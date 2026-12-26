@@ -3937,7 +3937,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private getFontFamilyFromPreset(): string {
         const preset = this.markdownSettings.fontFamily;
         if (preset === "serif") return "Georgia, Cambria, 'Times New Roman', Times, serif";
-        if (preset === "mono") return "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
+        if (preset === "mono") return 'var(--font-family-mono, "Fira Code", "Fira Mono", "JetBrains Mono", "Cascadia Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "Roboto Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace)';
         if (preset === "sans") return "Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
         return "ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
     }
@@ -4075,7 +4075,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 overflow-x: auto;
             }
             .cw-view-viewer-shell .markdown-viewer-content code {
-                font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+                font-family: var(--font-family-mono, "Fira Code", "Fira Mono", "JetBrains Mono", "Cascadia Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "Roboto Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace);
                 font-size: 0.92em;
             }` : ""}
 

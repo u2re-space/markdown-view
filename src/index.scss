@@ -844,7 +844,7 @@
             background-color: var(--view-toolbar-bg);
             color: --u2-contrast-color(var(--view-bg));
             border: none;
-            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-family: var(--font-family-mono, "Fira Code", "Fira Mono", "JetBrains Mono", "Cascadia Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "Roboto Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace);
             font-size: 0.8125rem;
             line-height: 1.5;
             /* WHY: pre-wrap on a phone wraps source but not overlay paint — selection drifts by lines. */
