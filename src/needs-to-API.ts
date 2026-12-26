@@ -41,6 +41,7 @@ import {
     loadCapacitorDocument,
     nativeUriFromSaveHandle,
     openNativeStorageDocument,
+    pickSafMount,
     readNativeStorageUri,
     toNativeStorageVirtualPath,
     writeNativeStorageFile,
@@ -315,6 +316,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private stateManager = createViewState<ViewerState>(STORAGE_KEY);
     private _sheet: CSSStyleSheet | null = null;
     private pasteController: AbortController | null = null;
+    private menuController: AbortController | null = null;
     private documentOpenListener: ((ev: Event) => void) | null = null;
     private shareIntentListener: ((ev: Event) => void) | null = null;
     private visibilityOpenListener: (() => void) | null = null;
@@ -452,13 +454,6 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             this.options.source = savedState.source;
         }
         this.applyRouteParams(options.params);
-        if (!options.initialContent) {
-            const fromParams = (options.params?.content as string | undefined)?.trim?.();
-            if (fromParams) {
-                this.rememberPaintBody(fromParams);
-                this.contentRef.value = fromParams;
-            }
-        }
     }
 
     render = function (options?: ViewOptions): HTMLElement {
@@ -1274,7 +1269,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             }
         })();
         if (bootBag?.content?.trim()) {
-            this.contentRef.value = bootBag.content;
+            this.adoptTextBody(bootBag.content);
             if (bootBag.filename) this.options.filename = bootBag.filename;
             if (bootBag.src) {
                 this.sourceUrl = this.normalizeSourceUrl(bootBag.src);
@@ -1283,7 +1278,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         }
         const handed = takeSkuHandoff("viewer", "document");
         if (handed?.content?.trim()) {
-            this.contentRef.value = handed.content;
+            this.adoptTextBody(handed.content);
             if (handed.filename) this.options.filename = handed.filename;
             if (handed.src) {
                 this.sourceUrl = this.normalizeSourceUrl(handed.src);
@@ -1303,7 +1298,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                     };
                     const detachedContent = String(payload?.content || "");
                     if (detachedContent.trim()) {
-                        this.contentRef.value = detachedContent;
+                        this.adoptTextBody(detachedContent);
                     }
                     if (payload?.filename) {
                         this.options.filename = String(payload.filename);
@@ -1388,7 +1383,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         }
         const contentParam = String(params.content || "");
         if (contentParam.trim()) {
-            this.contentRef.value = contentParam;
+            this.adoptTextBody(contentParam);
         } else if (sourceParam) {
             const rawSrc = String(sourceParam).trim();
             const src = toNativeStorageVirtualPath(rawSrc) || rawSrc;
@@ -1853,6 +1848,13 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             if (!button) return;
 
             const action = button.dataset.action;
+            if (action === "toggle-menu") {
+                e.preventDefault();
+                const menu = this.viewerMenuEl();
+                this.setViewerMenuOpen(!menu || menu.hidden, button);
+                return;
+            }
+            this.setViewerMenuOpen(false);
             switch (action) {
                 case "go-back":
                     void this.goPathHistoryBack();
@@ -1866,6 +1868,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 case "open":
                     this.handleOpen();
                     break;
+                case "mount-folder":
                 case "bind-assets":
                     void this.handleBindAssets();
                     break;
@@ -2009,6 +2012,27 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             void this.handlePaste(e as ClipboardEvent);
         }, { signal: this.pasteController.signal });
 
+        this.menuController?.abort();
+        this.menuController = new AbortController();
+        document.addEventListener("pointerdown", (e) => {
+            const menu = this.viewerMenuEl();
+            if (!menu || menu.hidden) return;
+            const path = (e.composedPath?.() as EventTarget[]) || [];
+            const chrome = this.viewerChromeEl();
+            const toggle = chrome?.querySelector('[data-action="toggle-menu"]');
+            if (path.includes(menu) || (toggle && path.includes(toggle))) return;
+            this.setViewerMenuOpen(false);
+        }, { signal: this.menuController.signal, capture: true });
+        document.addEventListener("keydown", (e) => {
+            if (e.key !== "Escape") return;
+            const menu = this.viewerMenuEl();
+            if (menu && !menu.hidden) {
+                this.setViewerMenuOpen(false);
+                const toggle = this.viewerChromeEl()?.querySelector<HTMLElement>('[data-action="toggle-menu"]');
+                toggle?.focus?.({ preventScroll: true });
+            }
+        }, { signal: this.menuController.signal });
+
         renderTarget?.addEventListener("click", (e) => {
             const target = e.target as HTMLElement | null;
             const link = target?.closest?.("a[href]") as HTMLAnchorElement | null;
@@ -2049,6 +2073,42 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 }
             });
         });
+    }
+
+    private viewerChromeEl(): HTMLElement | null {
+        const el =
+            this.element?.querySelector("[data-viewer-chrome]") ||
+            this.queryViewerSlotted("[data-viewer-chrome]") ||
+            this.element?.querySelector("[data-viewer-toolbar]") ||
+            this.queryViewerSlotted("[data-viewer-toolbar]");
+        return (el as HTMLElement | null) || null;
+    }
+
+    private viewerMenuEl(): HTMLElement | null {
+        const el =
+            this.viewerChromeEl()?.querySelector("[data-viewer-menu]") ||
+            this.queryViewerSlotted("[data-viewer-menu]");
+        return (el as HTMLElement | null) || null;
+    }
+
+    private setViewerMenuOpen(open: boolean, anchor?: HTMLElement | null): void {
+        const chrome = this.viewerChromeEl();
+        const menu = this.viewerMenuEl();
+        const toggle =
+            anchor ||
+            chrome?.querySelector<HTMLElement>('[data-action="toggle-menu"]') ||
+            this.queryViewerSlotted('[data-action="toggle-menu"]');
+        if (!menu) return;
+        menu.hidden = !open;
+        toggle?.setAttribute("aria-expanded", open ? "true" : "false");
+        if (!open) return;
+        const host = (menu.parentElement || chrome) as HTMLElement | null;
+        if (!host || !toggle) return;
+        const hostRect = host.getBoundingClientRect();
+        const buttonRect = toggle.getBoundingClientRect();
+        menu.style.top = `${Math.max(0, buttonRect.bottom - hostRect.top + 4)}px`;
+        menu.style.right = `${Math.max(0, hostRect.right - buttonRect.right)}px`;
+        menu.style.left = "auto";
     }
 
     private pathInputEl(): HTMLInputElement | null {
@@ -2218,21 +2278,34 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         })();
     }
 
-    /** Bind a sibling folder after Launch Queue / Share Target (no parent handle). */
+    /** Mount a sibling folder for relative assets without replacing the open document. */
     private async handleBindAssets(): Promise<void> {
+        if (isNativeStorageAvailable()) {
+            /* WHY: Android WebView has no usable webkitdirectory picker — use SAF tree picker. */
+            const mount = await pickSafMount().catch(() => null);
+            if (!mount?.path) {
+                this.showMessage("Folder picker cancelled");
+                return;
+            }
+            await ensureNativeStorageProvide();
+            const root = mount.path.endsWith("/") ? mount.path : `${mount.path}/`;
+            this.boundMountRoot = root;
+            this.boundDirectory = null;
+            this.sidecarAssets.clear();
+            this.watchVirtualSource(this.sourceUrl);
+            const bound = await this.rewireBoundMedia();
+            const label = mount.label ? ` ${mount.label}` : "";
+            this.showMessage(bound ? `Mounted${label} (${bound} refs)` : `Mounted${label || " folder"}`);
+            return;
+        }
         const picked = await pickSidecarDirectoryFiles();
         if (picked.directory && picked.root) {
             this.boundMountRoot = picked.root;
             this.boundDirectory = picked.directory;
-            const name = String(this.options.filename || "document.md").trim() || "document.md";
-            const virtual = `${picked.root}${name}`;
-            this.sourceUrl = this.normalizeSourceUrl(virtual);
-            this.options.source = virtual;
-            this.options.filename = name;
-            this.watchVirtualSource(virtual);
+            this.watchVirtualSource(this.sourceUrl);
             if (picked.files.length) this.rememberSidecarFiles(picked.files);
             const bound = await this.rewireBoundMedia();
-            this.showMessage(bound ? `Bound folder (${bound} refs)` : "Bound asset folder");
+            this.showMessage(bound ? `Mounted folder (${bound} refs)` : "Mounted folder");
             return;
         }
         if (!picked.files.length) {
@@ -2241,7 +2314,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         }
         this.rememberSidecarFiles(picked.files);
         const bound = await this.rewireBoundMedia();
-        this.showMessage(bound ? `Bound ${picked.files.length} files (${bound} refs)` : `Bound ${picked.files.length} files`);
+        this.showMessage(bound ? `Mounted folder (${bound} refs)` : `Mounted ${picked.files.length} files`);
     }
 
     private viewerMarkdownRoot(): HTMLElement | null {
@@ -2328,8 +2401,15 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         const input = document.createElement("input");
         input.type = "file";
         input.accept = ".md,.markdown,.mdown,.mkd,.mkdn,.mdtxt,.mdtext,.txt,.png,.jpg,.jpeg,.webp,.gif,.bmp,.svg,.avif,.pdf,text/markdown,text/plain,text/md,image/*,application/pdf";
+        input.style.position = "fixed";
+        input.style.inlineSize = "1px";
+        input.style.blockSize = "1px";
+        input.style.opacity = "0";
+        input.style.pointerEvents = "none";
+        const cleanup = () => input.remove();
         input.onchange = async () => {
             const file = input.files?.[0];
+            cleanup();
             if (file) {
                 try {
                     const ok = await this.ingestOpenedFile(file, { filename: file.name });
@@ -2340,6 +2420,8 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 }
             }
         };
+        input.addEventListener("cancel", cleanup, { once: true });
+        document.body.append(input);
         input.click();
     }
 
@@ -4265,6 +4347,8 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.isPointerInView = false;
         this.pasteController?.abort();
         this.pasteController = null;
+        this.menuController?.abort();
+        this.menuController = null;
         if (this.documentOpenListener) {
             window.removeEventListener("cwsp:document-open", this.documentOpenListener);
             this.documentOpenListener = null;

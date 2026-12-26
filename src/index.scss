@@ -1154,6 +1154,57 @@
         min-inline-size: 0;
     }
 
+    .view-viewer__chrome {
+        position: relative;
+        z-index: 10;
+    }
+
+    .view-viewer__toolbar .view-viewer__tabs {
+        flex: 0 0 auto;
+        inline-size: auto;
+        max-inline-size: none;
+        min-block-size: 0;
+        padding: 0;
+        background: transparent;
+        border: 0;
+        overflow: visible;
+        gap: var(--view-toolbar-group-gap, 0.125rem);
+    }
+
+    .view-viewer__tabs .view-viewer__btn[aria-selected="true"] {
+        background: color-mix(in oklab, var(--color-primary, #007acc) 14%, transparent);
+    }
+
+    .view-viewer__menu {
+        position: absolute;
+        z-index: 30;
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 0.125rem;
+        min-inline-size: 11rem;
+        max-inline-size: min(18rem, calc(100% - 1rem));
+        max-block-size: min(70vh, 24rem);
+        overflow-y: auto;
+        padding: 0.25rem;
+        border: 1px solid var(--view-border, color-mix(in oklab, var(--view-fg) 14%, transparent));
+        border-radius: var(--view-toolbar-btn-radius, 0.625rem);
+        background: var(--color-surface-container-high, var(--view-toolbar-bg, var(--color-surface, Canvas)));
+        color: var(--color-on-surface, var(--view-fg, CanvasText));
+        box-shadow: 0 16px 40px -18px color-mix(in oklab, #000 45%, transparent);
+        box-sizing: border-box;
+    }
+
+    .view-viewer__menu[hidden] {
+        display: none !important;
+    }
+
+    .view-viewer__menu .view-viewer__btn {
+        inline-size: 100%;
+        justify-content: flex-start;
+        text-align: start;
+    }
+
     .view-viewer__btn {
         display: inline-flex;
         align-items: center;
@@ -4799,6 +4850,255 @@
                     page-break-inside: avoid;
                 }
             }
+        }
+    }
+}
+
+/*
+ * Viewer markdown prose theme (unlayered).
+ *
+ * WHY: the @scope above includes `.view-viewer` / `.cw-view-viewer-shell` as scope
+ * roots, so selectors inside that scope cannot reference those roots themselves.
+ * The rendered markdown therefore fell back to veela normalize colors
+ * (`--color-bg-alt` for code/pre, theme primary for links) and lost the viewer
+ * `--md-*` tokens. Keep the prose theme outside the scope so light/dark contrast
+ * resolves correctly in standalone, slotted, PWA and CRX viewers.
+ */
+@media screen {
+    /* Pin scheme for light-dark() tokens even when a slotted host sets `color-scheme: light dark`. */
+    html[data-theme="light"] .cw-view-viewer-shell,
+    html[data-theme="light"] .view-viewer,
+    html[data-theme="light"] .view-viewer__md-root,
+    .cw-view-viewer-shell[data-theme="light"],
+    .view-viewer[data-theme="light"],
+    .view-viewer__md-root[data-theme="light"] {
+        color-scheme: light only;
+    }
+
+    html[data-theme="dark"] .cw-view-viewer-shell,
+    html[data-theme="dark"] .view-viewer,
+    html[data-theme="dark"] .view-viewer__md-root,
+    .cw-view-viewer-shell[data-theme="dark"],
+    .view-viewer[data-theme="dark"],
+    .view-viewer__md-root[data-theme="dark"] {
+        color-scheme: dark only;
+    }
+
+    .cw-view-viewer-shell,
+    .view-viewer {
+        --view-code-bg: color-mix(in oklab, var(--view-bg, #ffffff) 95%, var(--view-fg, #1f2328) 5%);
+        --view-code-fg: var(--view-fg, #{_viewer-css-light-dark("light-dark(#1f2328, #e6edf3)")});
+        --view-code-border: color-mix(in oklab, var(--view-fg, #1f2328) 14%, transparent);
+        --view-link-color: #{_viewer-css-light-dark("light-dark(color-mix(in oklab, var(--color-primary, #0969da) 72%, #063d8a), color-mix(in oklab, var(--color-primary, #7eb8ff) 55%, #d7ecff))")};
+        --view-link-hover: #{_viewer-css-light-dark("light-dark(color-mix(in oklab, var(--color-primary, #0969da) 50%, #04275e), color-mix(in oklab, var(--color-primary, #7eb8ff) 35%, #ffffff))")};
+    }
+
+    .cw-view-viewer-shell .cw-view-viewer__prose.markdown-body,
+    .cw-view-viewer-shell [data-render-target].markdown-body,
+    cw-view-viewer [data-render-target].markdown-body,
+    cw-view-viewer [data-render-target].cw-view-viewer__prose {
+        padding: var(--view-padding);
+        color: var(--view-fg, #{_viewer-css-light-dark("light-dark(#1f2328, #e6edf3)")});
+        background-color: var(--view-bg, #{_viewer-css-light-dark("light-dark(#ffffff, #0d1117)")});
+    }
+
+    .view-viewer__md-root {
+        flex: 1 1 auto;
+        min-block-size: 0;
+        min-inline-size: 0;
+        --md-fg-default: var(--view-fg, #{_viewer-css-light-dark("light-dark(#1f2328, #e6edf3)")});
+        --md-bg-default: var(--view-bg, #{_viewer-css-light-dark("light-dark(#ffffff, #0d1117)")});
+        --md-fg-muted: color-mix(in oklab, var(--md-fg-default) 68%, var(--md-bg-default));
+        --md-fg-accent: var(--view-link-color, #{_viewer-css-light-dark("light-dark(#0b5cad, #8ecbff)")});
+        --md-fg-accent-hover: var(--view-link-hover, var(--md-fg-accent));
+        --md-bg-subtle: color-mix(in oklab, var(--md-bg-default) 95%, var(--md-fg-default) 5%);
+        --md-bg-code: color-mix(in oklab, var(--md-bg-default) 95%, var(--md-fg-default) 5%);
+        --md-code-block-bg: var(--md-bg-code);
+        --md-code-block-fg: var(--md-fg-default);
+        --md-code-block-border: color-mix(in oklab, var(--md-fg-default) 14%, transparent);
+        --md-code-inline-bg: color-mix(in oklab, var(--md-bg-default) 92%, var(--md-fg-default) 8%);
+        --md-code-inline-fg: var(--md-fg-default);
+        --md-border-default: color-mix(in oklab, var(--md-fg-default) 20%, transparent);
+        --md-border-subtle: color-mix(in oklab, var(--md-fg-default) 12%, transparent);
+
+        color: var(--md-fg-default);
+
+        h1,
+        h2,
+        h3,
+        h4,
+        h5,
+        h6 {
+            color: var(--md-fg-default);
+        }
+
+        h1,
+        h2 {
+            border-block-end: 1px solid var(--md-border-subtle);
+            padding-block-end: 0.3em;
+        }
+
+        h6 {
+            color: var(--md-fg-muted);
+        }
+
+        p,
+        li,
+        dt,
+        dd,
+        td,
+        th {
+            color: var(--md-fg-default);
+        }
+
+        strong,
+        b {
+            font-weight: 600;
+        }
+
+        em,
+        i {
+            font-style: italic;
+        }
+
+        a {
+            color: var(--md-fg-accent);
+            text-decoration: underline;
+            text-decoration-thickness: 1px;
+            text-underline-offset: 2px;
+
+            &:hover {
+                color: var(--md-fg-accent-hover);
+                text-decoration-thickness: 2px;
+            }
+
+            &:not([href]) {
+                color: inherit;
+                text-decoration: none;
+            }
+        }
+
+        blockquote {
+            color: var(--md-fg-muted);
+            border-inline-start: 3px solid var(--md-border-default);
+            padding-inline: 1em;
+        }
+
+        :not(pre) > code,
+        :not(pre) > tt,
+        :not(pre) > samp {
+            background: var(--md-code-inline-bg);
+            color: var(--md-code-inline-fg);
+            border: 1px solid var(--md-border-subtle);
+            border-radius: 0.3em;
+            padding: 0.125em 0.3em;
+            font-size: 0.9em;
+        }
+
+        pre {
+            background: var(--md-code-block-bg);
+            color: var(--md-code-block-fg);
+            border: 1px solid var(--md-code-block-border);
+            border-radius: 0.5rem;
+            padding: 1rem;
+            overflow-x: auto;
+
+            a {
+                color: var(--md-fg-accent);
+            }
+
+            code,
+            tt,
+            samp {
+                display: block;
+                background: transparent;
+                color: inherit;
+                border: 0;
+                padding: 0;
+                font-size: inherit;
+            }
+        }
+
+        table,
+        th,
+        td {
+            border-color: var(--md-border-default);
+        }
+
+        th {
+            background-color: var(--md-bg-subtle);
+            color: var(--md-fg-default);
+        }
+
+        tr:nth-child(2n) td {
+            background-color: color-mix(in oklab, var(--md-bg-default) 97%, var(--md-fg-default) 3%);
+        }
+
+        hr {
+            border-color: var(--md-border-default);
+            background-color: var(--md-border-default);
+        }
+
+        kbd {
+            background-color: var(--md-bg-subtle);
+            color: var(--md-fg-default);
+            border: 1px solid var(--md-border-default);
+        }
+
+        .markdown-alert {
+            border-inline-start-color: var(--md-fg-accent);
+        }
+
+        .markdown-alert-title {
+            color: var(--md-fg-default);
+        }
+    }
+
+    /*
+     * Dropdown menu is outside `.view-viewer__toolbar`, so it has no toolbar
+     * container query context and must keep readable labels/icons on phones
+     * (Capacitor) where toolbar buttons collapse to icon-only.
+     */
+    .view-viewer__menu {
+        background: color-mix(in oklab, var(--view-bg, #ffffff) 96%, var(--view-fg, #1f2328) 4%);
+        color: var(--view-fg, #{_viewer-css-light-dark("light-dark(#1f2328, #e6edf3)")});
+    }
+
+    .view-viewer__menu .view-viewer__btn {
+        display: flex;
+        inline-size: 100%;
+        min-inline-size: 100%;
+        min-block-size: 2.25rem;
+        justify-content: flex-start;
+        gap: 0.5rem;
+        padding-block: 0.5rem;
+        padding-inline: 0.65rem;
+        color: var(--view-fg, #{_viewer-css-light-dark("light-dark(#1f2328, #e6edf3)")});
+
+        & > span {
+            display: inline-block;
+            position: static;
+            inline-size: auto;
+            min-inline-size: 0;
+            max-inline-size: 100%;
+            block-size: auto;
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            clip: auto;
+            opacity: 0.92;
+        }
+
+        & > ui-icon.view-viewer__toolbar-icon {
+            display: inline-block;
+            flex: 0 0 auto;
+            inline-size: 1.15rem;
+            block-size: 1.15rem;
+            --icon-size: 1.15rem;
+            --icon-color: var(--view-fg, #{_viewer-css-light-dark("light-dark(#1f2328, #e6edf3)")});
+            opacity: 1;
         }
     }
 }
