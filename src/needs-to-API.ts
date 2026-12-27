@@ -48,6 +48,7 @@ import {
     writeNativeStorageUri,
 } from "fl-ui/explorer/storage-bridge";
 import { loadSettings } from "com/config/Settings";
+import { scheduleIdle } from "fl-ui/explorer/utils";
 import { sendViewProtocolMessage } from "com/core/UniformViewTransport";
 import { inferCwspSkuFromLocation, publicHrefForSku, shouldHandoffViewToSibling, stashSkuHandoff, takeSkuHandoff } from "com/config/ecosystem-skus";
 import { dataUrlToFile, isAndroidLocalShareUri } from "com/routing/channel/sku-ingress";
@@ -351,7 +352,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private sidecarAssets = new Map<string, File>();
     private assetObjectUrls: string[] = [];
     private sourceObserver: { disconnect?: () => void } | null = null;
-    private boundFsChangeTimer = 0;
+    private boundFsChangeTimer: (() => void) | null = null;
     private customSheet: CSSStyleSheet | null = null;
     private userStyleModules: { screenCss: string; printCss: string } = { screenCss: "", printCss: "" };
     private markdownSettings: ViewerMarkdownSettings = {
@@ -1054,7 +1055,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 }
             };
             if (c.length > VIEWER_RAW_TEXTCONTENT_DEFER_CHARS) {
-                globalThis.setTimeout(assignRaw, 0);
+                scheduleIdle(assignRaw, 120);
             } else {
                 assignRaw();
             }
@@ -1234,11 +1235,11 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     }
 
     private scheduleBoundFsRewire(): void {
-        if (this.boundFsChangeTimer) clearTimeout(this.boundFsChangeTimer);
-        this.boundFsChangeTimer = globalThis.setTimeout(() => {
-            this.boundFsChangeTimer = 0;
+        if (this.boundFsChangeTimer) this.boundFsChangeTimer();
+        this.boundFsChangeTimer = scheduleIdle(() => {
+            this.boundFsChangeTimer = null;
             void this.onBoundFsChange();
-        }, 50) as unknown as number;
+        }, 50);
     }
 
     private async onBoundFsChange(): Promise<void> {
@@ -1735,11 +1736,19 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 if (!stillThisOpen()) return false;
                 if (!(file instanceof File)) {
                     if (bridge.isNativeStorageAvailable()) {
-                        const status = await bridge.getAllFilesStatus();
-                        if (!status.allFilesAccess) {
-                            void bridge.requestAllFilesAccess();
-                            this.showMessage("Allow all-files access, then Go again");
+                        const isDir = await bridge.isNativeStorageDirectory(normalizedSource).catch(() => false);
+                        if (isDir) {
+                            this.showMessage("This is a folder — open it in CWSP Explorer");
                             return false;
+                        }
+                        if (normalizedSource.startsWith("/sdcard")) {
+                            const requested = await bridge
+                                .requestAllFilesAccessIfNeeded("all-files-required")
+                                .catch(() => false);
+                            if (requested) {
+                                this.showMessage("Allow all-files access, then Go again");
+                                return false;
+                            }
                         }
                     }
                     this.showMessage("Could not open that path");
@@ -4421,6 +4430,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 uri?: string;
                 path?: string;
                 virtualPath?: string;
+                directory?: boolean | string | number;
                 hasFile?: boolean | string | number;
                 stashedAt?: number | string;
             };
@@ -4439,6 +4449,26 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             const local = isAndroidLocalShareUri(url) || isAndroidLocalShareUri(echo.text) || /^\/(?:sdcard|saf)(?:\/|$)/i.test(mapped);
             const mime = String(echo.mime || "").toLowerCase();
             const nameHint = String(echo.name || echo.title || "").toLowerCase();
+            let directoryTarget =
+                echo.directory === true || echo.directory === "true" || echo.directory === 1 || echo.directory === "1" ||
+                mime === "vnd.android.document/directory" || mime === "resource/folder" || mime === "inode/directory" ||
+                /\/$/.test(mapped) || /\/$/.test(url.split(/[?#]/)[0] || "");
+            if (!directoryTarget && mapped && /^\/(?:sdcard|saf)(?:\/|$)/i.test(mapped)) {
+                try {
+                    const { isNativeStorageDirectory } = await import("fl-ui/explorer/storage-bridge");
+                    directoryTarget = await isNativeStorageDirectory(mapped).catch(() => false);
+                } catch {
+                    /* web / no bridge */
+                }
+            }
+            if (directoryTarget) {
+                this.showMessage("This is a folder — open it in CWSP Explorer");
+                await invokeCwsPlatformIPC({
+                    channel: "launcher:ack-share",
+                    payload: stashedAt ? { stashedAt } : {}
+                }).catch(() => null);
+                return;
+            }
             const wantFile =
                 flagged ||
                 local ||
@@ -4575,8 +4605,8 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.isPointerInView = false;
         this.revokeAssetUrls();
         if (this.boundFsChangeTimer) {
-            clearTimeout(this.boundFsChangeTimer);
-            this.boundFsChangeTimer = 0;
+            this.boundFsChangeTimer();
+            this.boundFsChangeTimer = null;
         }
         this.sourceObserver?.disconnect?.();
         this.sourceObserver = null;
