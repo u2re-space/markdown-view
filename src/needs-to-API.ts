@@ -1290,7 +1290,10 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         const detachKey = String(params.detachKey || "").trim();
         if (detachKey) {
             try {
-                const payloadRaw = globalThis?.sessionStorage?.getItem?.(detachKey) || "";
+                const payloadRaw =
+                    globalThis?.sessionStorage?.getItem?.(detachKey) ||
+                    globalThis?.localStorage?.getItem?.(detachKey) ||
+                    "";
                 if (payloadRaw) {
                     const payload = JSON.parse(payloadRaw) as {
                         content?: string;
@@ -1317,6 +1320,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                     }
                 }
                 globalThis?.sessionStorage?.removeItem?.(detachKey);
+                globalThis?.localStorage?.removeItem?.(detachKey);
             } catch (error) {
                 console.warn("[Viewer] Failed to restore detached payload:", error);
             }
