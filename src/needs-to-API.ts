@@ -321,6 +321,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private documentOpenListener: ((ev: Event) => void) | null = null;
     private shareIntentListener: ((ev: Event) => void) | null = null;
     private visibilityOpenListener: (() => void) | null = null;
+    private pageHideListener: (() => void) | null = null;
     private capacitorOpenPull: Promise<void> = Promise.resolve();
     /** Image/PDF opened before the render slot exists — paint after `render()`. */
     private pendingBinaryPreview: File | null = null;
@@ -4335,10 +4336,18 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             this.visibilityOpenListener = (): void => {
                 if (document.visibilityState === "visible") {
                     void this.pullCapacitorPendingOpen().then(() => this.reloadNativeSourceIfEmpty());
+                } else {
+                    this.saveState();
                 }
             };
             document.addEventListener("visibilitychange", this.visibilityOpenListener);
             window.addEventListener("pageshow", this.visibilityOpenListener);
+        }
+        if (!this.pageHideListener) {
+            this.pageHideListener = (): void => {
+                this.saveState();
+            };
+            window.addEventListener("pagehide", this.pageHideListener);
         }
         ensureViewerIconRuntime();
         installNativeShowSaveFilePicker();
@@ -4374,6 +4383,10 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             document.removeEventListener("visibilitychange", this.visibilityOpenListener);
             window.removeEventListener("pageshow", this.visibilityOpenListener);
             this.visibilityOpenListener = null;
+        }
+        if (this.pageHideListener) {
+            window.removeEventListener("pagehide", this.pageHideListener);
+            this.pageHideListener = null;
         }
         this.windowDnDController?.abort();
         this.windowDnDController = null;
@@ -4591,7 +4604,8 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         if (!raw || isIngressSourceToken(raw)) return;
         const mapped = toNativeStorageVirtualPath(raw);
         if (!/^(?:content|file):/i.test(raw) && !/^\/(?:sdcard|saf)(?:\/|$)/i.test(mapped || raw)) return;
-        const cur = String(this.contentRef.value || "").trim();
+        if (this.rawEditorDirty || this.viewMode === "raw") return;
+        const cur = String(this.paintBody() || "").trim();
         const empty =
             !cur ||
             cur === DEFAULT_CONTENT ||
