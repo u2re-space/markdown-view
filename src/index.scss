@@ -185,6 +185,11 @@
 
     @layer base {
 
+        :host {
+            user-select: none;
+            * { user-select: none; }
+        }
+
         /*
         * Shell = column flex. Typical tree: .cw-view-viewer-shell > .view-viewer >
         *   toolbar + .view-viewer__content[data-viewer-content] > pre[raw] + prose[data-render-target].
@@ -798,18 +803,18 @@
         .cw-view-viewer-shell [data-render-target],
         .cw-view-viewer-shell [data-render-target] * {
             pointer-events: auto;
-            user-select: text;
-            -webkit-user-select: text;
-            -webkit-touch-callout: default;
+            user-select: none;
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
         }
 
         /* Slotted prose lives in cw-view-viewer light DOM (not under .cw-view-viewer-shell in the tree). */
         cw-view-viewer [data-render-target],
         cw-view-viewer [data-render-target] * {
             pointer-events: auto;
-            user-select: text;
-            -webkit-user-select: text;
-            -webkit-touch-callout: default;
+            user-select: none;
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
         }
 
         /*
@@ -4311,9 +4316,9 @@
         .cw-view-viewer-shell [data-render-target],
         .cw-view-viewer-shell [data-render-target] * {
             pointer-events: auto;
-            user-select: text;
-            -webkit-user-select: text;
-            -webkit-touch-callout: default;
+            user-select: none;
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
         }
 
         /* Slotted prose lives in cw-view-viewer light DOM (not under .cw-view-viewer-shell in the tree). */
@@ -4321,9 +4326,9 @@
         cw-view-viewer [data-render-target] * {
             pointer-events: auto;
 
-            user-select: text;
-            -webkit-user-select: text;
-            -webkit-touch-callout: default;
+            user-select: none;
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
         }
 
         /*

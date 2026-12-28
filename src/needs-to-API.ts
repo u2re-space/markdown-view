@@ -129,6 +129,16 @@ const ensureViewerIconRuntime = (): void => {
 };
 
 /* WHY: `writeText()` resolves void — callers must not treat `!result?.ok` as failure. */
+const readClipboardTextFromDeviceSafe = async (): Promise<string> => {
+    try {
+        const { readClipboardTextFromDevice } = await import("com/routing/native/clipboard-device");
+        const text = await readClipboardTextFromDevice();
+        return typeof text === "string" ? text : "";
+    } catch {
+        return "";
+    }
+};
+
 const writeClipboardText = async (text: string): Promise<boolean> => {
     try {
         const { writeClipboardTextToDevice } = await import("com/routing/native/clipboard-device");
@@ -2184,6 +2194,43 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         hexHost?.addEventListener("input", () => {
             this.hexEditorDirty = true;
         });
+        if (hexHost && !(hexHost as HTMLElement & { __cwspHexClipboardBound?: boolean }).__cwspHexClipboardBound) {
+            (hexHost as HTMLElement & { __cwspHexClipboardBound?: boolean }).__cwspHexClipboardBound = true;
+            hexHost.addEventListener("cwsp-hex-copy", (e: Event) => {
+                const detail = (e as CustomEvent<{ text?: string }>).detail;
+                const text = detail?.text || "";
+                if (!text) return;
+                e.preventDefault();
+                void writeClipboardText(text)
+                    .then((ok) => {
+                        if (ok) this.showMessage("Copied hex to clipboard");
+                        else this.showMessage("Failed to copy to clipboard");
+                    })
+                    .catch(() => this.showMessage("Failed to copy to clipboard"));
+            });
+            hexHost.addEventListener("cwsp-hex-paste", (e: Event) => {
+                const detail = (e as CustomEvent<{ apply?: (text: string) => void }>).detail;
+                e.preventDefault();
+                void (async () => {
+                    try {
+                        const { files, text } = await this.readSystemClipboard();
+                        if (files.length === 0 && text) {
+                            detail?.apply?.(text);
+                            this.showMessage("Pasted at selection");
+                            return;
+                        }
+                        if (files.length > 0) {
+                            await this.ingestPastedPayload(files, text);
+                            return;
+                        }
+                        this.showMessage("Clipboard is empty or access denied");
+                    } catch (error) {
+                        console.error("[ViewerView] Hex paste failed:", error);
+                        this.showMessage("Could not read clipboard — check permissions");
+                    }
+                })();
+            });
+        }
 
         const onSaveKey = (e: KeyboardEvent): void => {
             if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
@@ -2685,6 +2732,10 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private handleSelectAll(): void {
         if (this.viewMode === "hex") {
             const hex = this.hexEditorEl();
+            if (isHexEditorHost(hex) && typeof hex.selectAll === "function") {
+                hex.selectAll();
+                return;
+            }
             const ta = isHexEditorHost(hex) ? hex.sourceElement : null;
             if (!ta) return;
             ta.focus({ preventScroll: true });
@@ -2707,6 +2758,11 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private insertTextInRawEditor(text: string): boolean {
         if (this.viewMode === "hex") {
             const hex = this.hexEditorEl();
+            if (isHexEditorHost(hex) && typeof hex.insertText === "function") {
+                const ok = hex.insertText(text);
+                if (ok) this.hexEditorDirty = true;
+                return ok;
+            }
             const ta = isHexEditorHost(hex) ? hex.sourceElement : null;
             if (!ta) return false;
             ta.focus({ preventScroll: true });
@@ -2755,7 +2811,9 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         if (this.viewMode === "hex") {
             const hex = this.hexEditorEl();
             const ta = isHexEditorHost(hex) ? hex.sourceElement : null;
-            const selected = ta ? ta.value.slice(ta.selectionStart ?? 0, ta.selectionEnd ?? 0) : "";
+            const hostSelected =
+                isHexEditorHost(hex) && typeof hex.selectedText === "function" ? hex.selectedText() : "";
+            const selected = hostSelected || (ta ? ta.value.slice(ta.selectionStart ?? 0, ta.selectionEnd ?? 0) : "");
             const raw = selected || (isHexEditorHost(hex) ? hex.value : "");
             if (!raw.trim()) {
                 this.showMessage("No content to copy");
@@ -2889,7 +2947,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             caret?.focus({ preventScroll: true });
         } else {
             const hex = this.hexEditorEl();
-            if (isHexEditorHost(hex)) hex.sourceElement?.focus({ preventScroll: true });
+            if (isHexEditorHost(hex)) hex.focus({ preventScroll: true });
         }
     }
 
@@ -3663,6 +3721,9 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private async readSystemClipboard(): Promise<{ files: File[]; text?: string }> {
         const files: File[] = [];
         let text: string | undefined;
+
+        const deviceText = await readClipboardTextFromDeviceSafe();
+        if (deviceText.trim()) return { files, text: deviceText };
 
         if (typeof navigator === "undefined" || !navigator.clipboard) {
             return { files, text };
