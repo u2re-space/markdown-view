@@ -31,7 +31,18 @@ import { createViewState } from "views/types";
 import { createViewConstructor } from "views/registry";
 import { ViewerChannelAction, ExplorerChannelAction } from "views/apis/channel-actions";
 import { createViewerChrome } from "./ts/Toolbar";
-import { bytesAreUtf8Text, bytesToLatin1, createHexEditorHost, createRawEditorHost, isHexEditorHost, isRawEditorHost, latin1ToBytes } from "./ts/Viewer";
+import {
+    bytesAreUtf8Text,
+    bytesToLatin1,
+    createHexEditorHost,
+    createRawEditorHost,
+    decodeBytesWithEncoding,
+    encodeTextWithEncoding,
+    isHexEditorHost,
+    isRawEditorHost,
+    latin1ToBytes,
+    normalizeHexEncoding
+} from "./ts/Viewer";
 import {
     createNativeStorageDocument,
     ensureNativeStorageProvide,
@@ -220,6 +231,147 @@ const DEFAULT_CONTENT = `# This is content`;
 /** Interpret must not paint Latin1 as markdown. Image/PDF preview still uses interpret. */
 const HEX_ONLY_NAME = /\.(?:bin|dat|wasm|spv|zip|7z|gz|so|apk|exe|dll|class|o|woff2?)$/i;
 
+type ViewerDefaultMode = "interpret" | "raw" | "hex";
+type BinaryPreviewKind = "none" | "image" | "svg" | "pdf" | "binary";
+type TextEncodingMode = "auto" | "utf-8" | "latin1" | "windows-1251";
+
+const MARKDOWN_NAME_RE = /\.(?:md|markdown|mdown|mkd|mkdn|mdtxt|mdtext)(?:$|[?#])/i;
+const SVG_NAME_RE = /\.svg(?:$|[?#])/i;
+const XML_NAME_RE = /\.xml(?:$|[?#])/i;
+const RASTER_IMAGE_NAME_RE = /\.(?:png|jpe?g|gif|webp|bmp|ico|avif|jxl|tiff?|heic|heif)(?:$|[?#])/i;
+const PDF_NAME_RE = /\.pdf(?:$|[?#])/i;
+const CODE_TEXT_NAME_RE = /\.(?:txt|text|mdx|html?|xhtml|css|scss|sass|less|json|jsonc|json5|xml|svg|ya?ml|toml|ini|cfg|conf|env|log|csv|tsv|tsx?|jsx?|mjs|cjs|mts|cts|vue|svelte|py|rb|go|rs|java|kt|kts|swift|c|cc|cpp|cxx|h|hpp|cs|php|sh|bash|zsh|fish|sql|graphql|gql|proto|dockerfile|makefile|cmake|gradle|lua|r|dart|scala|clj|ex|exs|erl|hs|ml|fs|pl|pm|vim|patch|diff|rst|tex|bat|ps1)(?:$|[?#])/i;
+
+const basenameOf = (raw: string): string => {
+    const clean = String(raw || "").split(/[?#]/)[0] || "";
+    return clean.replace(/\\/g, "/").split("/").pop() || clean;
+};
+
+const looksLikeMarkdownDocument = (name?: string | null, mime?: string | null): boolean => {
+    const type = String(mime || "").toLowerCase();
+    return type.includes("markdown") || MARKDOWN_NAME_RE.test(basenameOf(String(name || "")));
+};
+
+const looksLikeSvgDocument = (name?: string | null, mime?: string | null, bytes?: Uint8Array | null): boolean => {
+    const type = String(mime || "").toLowerCase();
+    if (type === "image/svg+xml" || SVG_NAME_RE.test(basenameOf(String(name || "")))) return true;
+    if (bytes?.length) {
+        const head = new TextDecoder("utf-8", { fatal: false })
+            .decode(bytes.subarray(0, Math.min(bytes.length, 512)))
+            .trimStart()
+            .toLowerCase();
+        return head.startsWith("<svg") || (head.startsWith("<?xml") && head.includes("<svg"));
+    }
+    return false;
+};
+
+const looksLikeXmlDocument = (name?: string | null, mime?: string | null, bytes?: Uint8Array | null): boolean => {
+    if (looksLikeSvgDocument(name, mime, bytes)) return false;
+    const type = String(mime || "").toLowerCase();
+    if (type === "application/xml" || type === "text/xml" || XML_NAME_RE.test(basenameOf(String(name || "")))) {
+        return true;
+    }
+    if (bytes?.length) {
+        const head = new TextDecoder("utf-8", { fatal: false })
+            .decode(bytes.subarray(0, Math.min(bytes.length, 256)))
+            .trimStart()
+            .toLowerCase();
+        return head.startsWith("<?xml");
+    }
+    return false;
+};
+
+const looksLikeRasterImage = (name?: string | null, mime?: string | null): boolean => {
+    const type = String(mime || "").toLowerCase();
+    if (type === "image/svg+xml") return false;
+    if (type.startsWith("image/")) return true;
+    return RASTER_IMAGE_NAME_RE.test(basenameOf(String(name || "")));
+};
+
+const looksLikePdf = (name?: string | null, mime?: string | null): boolean => {
+    const type = String(mime || "").toLowerCase();
+    return type === "application/pdf" || PDF_NAME_RE.test(basenameOf(String(name || "")));
+};
+
+const looksLikeTextMimeOrName = (name?: string | null, mime?: string | null): boolean => {
+    const type = String(mime || "").toLowerCase();
+    if (
+        type.startsWith("text/") ||
+        type === "application/json" ||
+        type.includes("json") ||
+        type.includes("xml") ||
+        type.includes("javascript") ||
+        type.includes("typescript") ||
+        type.includes("yaml") ||
+        type.includes("x-sh") ||
+        type.includes("x-python")
+    ) {
+        return true;
+    }
+    return CODE_TEXT_NAME_RE.test(basenameOf(String(name || "")));
+};
+
+const bytesLookTextual = (bytes?: Uint8Array | null): boolean => {
+    if (!bytes?.length) return true;
+    const sample = bytes.subarray(0, Math.min(bytes.length, 8192));
+    for (let i = 0; i < sample.length; i++) if (sample[i] === 0) return false;
+    try {
+        new TextDecoder("utf-8", { fatal: true }).decode(sample);
+        return true;
+    } catch {
+        /* not UTF-8 — check printable ratio for legacy single-byte text */
+    }
+    let printable = 0;
+    for (let i = 0; i < sample.length; i++) {
+        const b = sample[i];
+        if (b === 9 || b === 10 || b === 12 || b === 13 || (b >= 32 && b < 127) || b >= 160) printable++;
+    }
+    return printable / sample.length >= 0.85;
+};
+
+const decodeTextBytes = (bytes: Uint8Array): string => {
+    try {
+        if (!bytes.length) return "";
+        if (bytesAreUtf8Text(bytes)) return new TextDecoder("utf-8").decode(bytes);
+        try {
+            return new TextDecoder("windows-1251").decode(bytes);
+        } catch {
+            return new TextDecoder("latin1").decode(bytes);
+        }
+    } catch {
+        return "";
+    }
+};
+
+const defaultViewerModeForDocument = (opts: {
+    name?: string | null;
+    mime?: string | null;
+    bytes?: Uint8Array | null;
+    imageDefaultMode?: "preview" | "hex";
+}): ViewerDefaultMode => {
+    const name = opts.name || "";
+    const mime = opts.mime || "";
+    const bytes = opts.bytes || null;
+    if (looksLikeSvgDocument(name, mime, bytes) || looksLikeXmlDocument(name, mime, bytes)) return "raw";
+    if (looksLikeMarkdownDocument(name, mime)) return "interpret";
+    if (looksLikeRasterImage(name, mime)) return opts.imageDefaultMode === "hex" ? "hex" : "interpret";
+    if (looksLikePdf(name, mime)) return "hex";
+    if (HEX_ONLY_NAME.test(basenameOf(name))) return "hex";
+    if (looksLikeTextMimeOrName(name, mime) || bytesLookTextual(bytes)) return "raw";
+    return "hex";
+};
+
+const binaryPreviewKindForDocument = (opts: {
+    name?: string | null;
+    mime?: string | null;
+    bytes?: Uint8Array | null;
+}): BinaryPreviewKind => {
+    if (looksLikeSvgDocument(opts.name, opts.mime, opts.bytes)) return "svg";
+    if (looksLikeRasterImage(opts.name, opts.mime)) return "image";
+    if (looksLikePdf(opts.name, opts.mime)) return "pdf";
+    return "binary";
+};
+
 const latin1BytesOrNull = (text: string): Uint8Array | null => {
     const raw = String(text || "");
     const out = new Uint8Array(raw.length);
@@ -328,6 +480,10 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private pendingBinaryPreview: File | null = null;
     /** INVARIANT: markdown `contentRef` must not overwrite an in-place image/PDF. */
     private binaryPreviewActive = false;
+    private binaryPreviewKind: BinaryPreviewKind = "none";
+    private currentMimeType = "";
+    private currentTextEncoding: TextEncodingMode = "auto";
+    private previewObjectUrl: string | null = null;
     /** Whole-page drag/drop when the viewer is standalone (captures misses on shell padding). */
     private windowDnDController: AbortController | null = null;
     private isViewVisible = false;
@@ -620,8 +776,18 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     /**
      * Apply markdown read from transports (file/url/message). Blocks obvious binary/mojibake before mutating reactive content (`contentRef`).
      */
-    private ingestOpenedMarkdownBody(body: string, filename?: string, source?: string | null): void {
+    private ingestOpenedMarkdownBody(
+        body: string,
+        filename?: string,
+        source?: string | null,
+        preferredMode?: ViewerDefaultMode,
+        encoding?: TextEncodingMode,
+        sourceBytes?: Uint8Array
+    ): void {
+        this.currentTextEncoding = normalizeHexEncoding(encoding || "auto");
         this.binaryPreviewActive = false;
+        this.binaryPreviewKind = "none";
+        this.currentMimeType = "";
         this.pendingBinaryPreview = null;
         if (!String(body || "").trim()) return;
         if (body.length > 0 && textIngressLooksCorrupt(body)) {
@@ -655,9 +821,30 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             this.applyViewSurfaces();
             return;
         }
+        const kindName = String(filename || source || "").trim();
+        const defaultMode: ViewerDefaultMode =
+            preferredMode ||
+            (kindName
+                ? looksLikeMarkdownDocument(filename || source, "")
+                    ? "interpret"
+                    : looksLikeTextMimeOrName(filename || source, "")
+                      ? "raw"
+                      : defaultViewerModeForDocument({ name: kindName, bytes: new TextEncoder().encode(body) })
+                : "interpret");
+        this.viewMode = defaultMode;
         this.setContent(body, filename, source ?? undefined);
         const raw = this.rawEditorEl();
-        if (isRawEditorHost(raw)) raw.value = body;
+        if (isRawEditorHost(raw)) {
+            raw.setEncoding(this.currentTextEncoding, false);
+            raw.value = body;
+        }
+        if (sourceBytes) {
+            this.lastGoodBytes = sourceBytes;
+        } else if (this.currentTextEncoding !== "auto" && this.currentTextEncoding !== "utf-8") {
+            this.lastGoodBytes = encodeTextWithEncoding(body, this.currentTextEncoding);
+        }
+        this.applyViewSurfaces(this.rawEditorEl(), this.queryViewerSlotted("[data-render-target]"));
+        if (defaultMode === "interpret") this.repaintMarkdown();
         this.saveState();
     }
 
@@ -693,7 +880,15 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             if (source) this.syncOpenedPath(source);
             return;
         }
-        this.ingestOpenedMarkdownBody(doc.content, filename || doc.name, source);
+        const name = filename || doc.name;
+        const bytes = new TextEncoder().encode(String(doc.content || ""));
+        const preferred = defaultViewerModeForDocument({
+            name,
+            mime: doc.mime || "",
+            bytes,
+            imageDefaultMode: "preview"
+        });
+        this.ingestOpenedMarkdownBody(doc.content, name, source, preferred === "hex" ? "raw" : preferred);
         this.rememberOpenedWriteBack(doc.uri || null, doc.virtualPath || null);
         if (source) this.syncOpenedPath(source);
     }
@@ -1007,15 +1202,11 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 if (isRawEditorHost(rawTarget)) {
                     this.paintingRaw = true;
                     try {
-                        /* PERF: binary Latin1 paints in idle chunks — do not join lastGoodBytes here. */
-                        /* INVARIANT: UTF-8 text leaving HEX must not paint as Latin1. */
-                        if (this.preferByteSave && !bytesAreUtf8Text(this.lastGoodBytes)) {
-                            rawTarget.setLatin1Bytes(this.lastGoodBytes);
-                        } else {
-                            rawTarget.value = this.preferByteSave
-                                ? new TextDecoder("utf-8").decode(this.lastGoodBytes)
-                                : c;
-                        }
+                        /* PERF: binary paints via decoded text; keep selected encoding in sync. */
+                        rawTarget.setEncoding(this.currentTextEncoding, false);
+                        rawTarget.value = this.preferByteSave
+                            ? decodeBytesWithEncoding(this.lastGoodBytes, this.currentTextEncoding)
+                            : c;
                         if (!this.preferByteSave && c.length <= 48_000) {
                             try {
                                 rawTarget.highlight(lang);
@@ -1209,6 +1400,10 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             try { URL.revokeObjectURL(url); } catch { /* ignore */ }
         }
         this.assetObjectUrls = [];
+        if (this.previewObjectUrl) {
+            try { URL.revokeObjectURL(this.previewObjectUrl); } catch { /* ignore */ }
+            this.previewObjectUrl = null;
+        }
     }
 
     private hasBoundAssets(): boolean {
@@ -1837,6 +2032,31 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         }
     }
 
+    #onRawEncodingChange = (ev: Event): void => {
+        const detail = (ev as CustomEvent<{ encoding?: string }>).detail;
+        const enc = normalizeHexEncoding(detail?.encoding);
+        if (enc === this.currentTextEncoding) return;
+        const raw = this.rawEditorEl();
+        if (!isRawEditorHost(raw)) return;
+        if (this.rawEditorDirty) {
+            const draft = this.flushRawEditor();
+            this.lastGoodBytes = encodeTextWithEncoding(draft, this.currentTextEncoding);
+            this.lastGoodBody = draft;
+        }
+        this.currentTextEncoding = enc;
+        const text = decodeBytesWithEncoding(this.lastGoodBytes, enc);
+        this.lastGoodBody = text;
+        this.contentRef.value = text;
+        this.rawEditorDirty = false;
+        this.paintingRaw = true;
+        try {
+            raw.setEncoding(enc, false);
+            raw.value = text;
+        } finally {
+            this.paintingRaw = false;
+        }
+    };
+
     private setupEventHandlers(rawElement?: HTMLElement): void {
         if (!this.element) return;
 
@@ -1950,6 +2170,15 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             if (this.paintingRaw) return;
             this.rawEditorDirty = true;
         });
+        const rawHost = this.rawEditorEl();
+        if (isRawEditorHost(rawHost)) {
+            rawHost.setEncoding(this.currentTextEncoding, false);
+            const marker = rawHost as HTMLElement & { __cwspRawEncodingBound?: boolean };
+            if (!marker.__cwspRawEncodingBound) {
+                marker.__cwspRawEncodingBound = true;
+                rawHost.addEventListener("cwsp-raw-encoding-change", this.#onRawEncodingChange as EventListener);
+            }
+        }
 
         const hexHost = this.hexEditorEl();
         hexHost?.addEventListener("input", () => {
@@ -2650,7 +2879,10 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         if (next === "hex") this.paintHexFromBytes();
         if (next === "raw") this.paintRawFromBytes();
         if (next === "interpret") {
-            if (this.binaryPreviewActive) return;
+            if (this.binaryPreviewActive) {
+                this.renderBinaryPreviewSurface();
+                return;
+            }
             this.repaintMarkdown();
         } else if (next === "raw") {
             const caret = this.rawSourceEl();
@@ -2663,13 +2895,18 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
 
     private commitActiveEditor(): void {
         if (this.viewMode === "raw") {
+            const wasDirty = this.rawEditorDirty;
             const text = this.flushRawEditor();
-            /* INVARIANT: binary / hex SoT is lastGoodBytes. UTF-8 raw must not replace PNG bytes. */
-            if (this.preferByteSave && !bytesAreUtf8Text(this.lastGoodBytes)) {
-                if (this.rawEditorDirty) this.adoptBytes(latin1ToBytes(text));
+            if (!wasDirty) {
+                this.lastGoodBody = text;
                 return;
             }
-            this.adoptTextBody(text);
+            /* INVARIANT: binary / hex SoT is lastGoodBytes. Preserve old Latin1 edit behavior on Auto binary. */
+            const enc: TextEncodingMode =
+                this.currentTextEncoding === "auto" && this.preferByteSave && !bytesAreUtf8Text(this.lastGoodBytes)
+                    ? "latin1"
+                    : this.currentTextEncoding;
+            this.adoptTextBody(text, { encoding: enc });
         } else if (this.viewMode === "hex") {
             this.flushHexEditor();
         }
@@ -2680,20 +2917,16 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         if (isRawEditorHost(raw)) {
             this.paintingRaw = true;
             try {
-                if (this.preferByteSave && !bytesAreUtf8Text(this.lastGoodBytes)) {
-                    raw.setLatin1Bytes(this.lastGoodBytes);
-                } else {
-                    raw.value = this.preferByteSave
-                        ? new TextDecoder("utf-8").decode(this.lastGoodBytes)
-                        : this.lastGoodBody;
-                }
+                raw.setEncoding(this.currentTextEncoding, false);
+                const text = decodeBytesWithEncoding(this.lastGoodBytes, this.currentTextEncoding);
+                raw.value = text;
             } finally {
                 this.paintingRaw = false;
             }
         }
     }
 
-    private adoptTextBody(text: string): void {
+    private adoptTextBody(text: string, opts?: { encoding?: TextEncodingMode; bytes?: Uint8Array }): void {
         const next = String(text ?? "");
         if (next.trim()) {
             this.lastGoodBody = next;
@@ -2702,7 +2935,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             this.lastGoodBody = next;
         }
         this.contentRef.value = next;
-        this.lastGoodBytes = new TextEncoder().encode(this.lastGoodBody);
+        this.lastGoodBytes = opts?.bytes ?? encodeTextWithEncoding(this.lastGoodBody, opts?.encoding ?? this.currentTextEncoding);
         this.preferByteSave = false;
     }
 
@@ -2732,9 +2965,16 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         const host = this.hexEditorEl();
         if (isHexEditorHost(host)) {
             const bytes = host.commitBytes();
-            /* WHY: leaving HEX used to mark any buffer binary — raw then showed UTF-8 as Latin1. */
-            if (bytesAreUtf8Text(bytes)) this.adoptTextBody(new TextDecoder("utf-8").decode(bytes));
-            else this.adoptBytes(bytes);
+            /* WHY: leaving HEX must decode with the selected text encoding (UTF-8 / cp1251 / Latin-1). */
+            if (bytesAreUtf8Text(bytes)) {
+                this.adoptTextBody(new TextDecoder("utf-8").decode(bytes), { encoding: "utf-8", bytes });
+            } else {
+                this.lastGoodBytes = bytes;
+                this.lastGoodBody = decodeBytesWithEncoding(bytes, this.currentTextEncoding);
+                this.contentRef.value = this.lastGoodBody;
+                if (this.lastGoodBody.trim()) this.userClearedDocument = false;
+                this.preferByteSave = true;
+            }
             this.hexEditorDirty = false;
             return bytes;
         }
@@ -2913,7 +3153,11 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private saveBody(): string | Uint8Array {
         this.commitActiveEditor();
         if (this.preferByteSave) return this.lastGoodBytes;
-        return this.flushRawEditor();
+        const text = this.flushRawEditor();
+        if (this.currentTextEncoding !== "auto" && this.currentTextEncoding !== "utf-8") {
+            return encodeTextWithEncoding(text, this.currentTextEncoding);
+        }
+        return text;
     }
 
     private async handleSave(): Promise<void> {
@@ -3593,15 +3837,31 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         return looksLikePreviewableBinary(file);
     }
 
-    /** Share Target / Open-with: replace the painted document without open-policy handoff. */
+    /** Share Target / Open-with: route by file type to markdown, text editor, hex or preview. */
     private async paintSharedIngressFile(
         file: File,
         filename?: string,
         source?: string | null
     ): Promise<boolean> {
-        const name = String(filename || file.name || "").trim();
-        if (this.looksLikeBinaryPreviewFile(file) || !this.isTextLikeFile(file)) {
-            this.showSharedBinaryPreview(file);
+        const name = String(filename || file.name || "file").trim();
+        const mime = String(file.type || "").toLowerCase();
+        const bytes = new Uint8Array(await file.arrayBuffer().catch(() => new ArrayBuffer(0)));
+        const isSvg = looksLikeSvgDocument(name, mime, bytes);
+        const isXml = looksLikeXmlDocument(name, mime, bytes);
+        const isMarkdown = looksLikeMarkdownDocument(name, mime);
+        const isImage = looksLikeRasterImage(name, mime);
+        const isPdf = looksLikePdf(name, mime);
+        const forceBinary = HEX_ONLY_NAME.test(basenameOf(name));
+        const isText = !forceBinary && (looksLikeTextMimeOrName(name, mime) || bytesLookTextual(bytes));
+        const imageDefaultMode = isImage ? await this.getImageDefaultMode() : "preview";
+        const defaultMode = defaultViewerModeForDocument({ name, mime, bytes, imageDefaultMode });
+        if (isSvg || isImage || isPdf || forceBinary || (!isMarkdown && !isText && !isXml)) {
+            await this.showSharedBinaryPreview(file, {
+                defaultMode: isSvg || isXml ? "raw" : defaultMode,
+                filename: name,
+                mime,
+                bytes
+            });
             if (name) this.options.filename = name;
             if (source) {
                 this.sourceUrl = this.normalizeSourceUrl(source);
@@ -3610,9 +3870,30 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             }
             return true;
         }
-        const body = await file.text().catch(() => "");
+        if (!bytesLookTextual(bytes) && !isMarkdown && !isXml) {
+            await this.showSharedBinaryPreview(file, { defaultMode: "hex", filename: name, mime, bytes });
+            if (name) this.options.filename = name;
+            if (source) {
+                this.sourceUrl = this.normalizeSourceUrl(source);
+                this.options.source = source;
+                this.syncOpenedPath(this.sourceUrl);
+            }
+            return true;
+        }
+        const textEncoding = await this.getTextEncodingMode();
+        const body = decodeBytesWithEncoding(bytes, textEncoding);
+        if (!String(body || "").trim() && bytes.length > 0) {
+            await this.showSharedBinaryPreview(file, { defaultMode: "hex", filename: name, mime, bytes });
+            if (name) this.options.filename = name;
+            if (source) {
+                this.sourceUrl = this.normalizeSourceUrl(source);
+                this.options.source = source;
+                this.syncOpenedPath(this.sourceUrl);
+            }
+            return true;
+        }
         if (!String(body || "").trim()) return false;
-        this.ingestOpenedMarkdownBody(body, name || file.name, source ?? null);
+        this.ingestOpenedMarkdownBody(body, name || file.name, source ?? null, defaultMode, textEncoding, bytes);
         return true;
     }
 
@@ -3654,7 +3935,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             }
         }
         if (this.looksLikeBinaryPreviewFile(file)) {
-            this.showSharedBinaryPreview(file);
+            await this.showSharedBinaryPreview(file);
             if (opts?.virtualPath) {
                 this.sourceUrl = this.normalizeSourceUrl(opts.virtualPath);
                 this.options.source = opts.virtualPath;
@@ -3705,98 +3986,167 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             console.warn("[Viewer] Open-policy handoff failed:", error);
         }
         if (this.looksLikeBinaryPreviewFile(file)) {
-            this.showSharedBinaryPreview(file);
+            await this.showSharedBinaryPreview(file);
             return true;
         }
         this.showMessage(`Could not send ${filename} to ${dest}`);
         return false;
     }
 
-    /** Image / PDF / downloadable blob — not markdown ingest. */
-    private showSharedBinaryPreview(file: File): void {
-        this.binaryPreviewActive = true;
+    private async getTextEncodingMode(): Promise<TextEncodingMode> {
+        try {
+            const stored = globalThis.localStorage?.getItem?.("cwsp:text-encoding");
+            if (stored) return normalizeHexEncoding(stored);
+        } catch {
+            /* private mode */
+        }
+        try {
+            const settings = await loadSettings();
+            return normalizeHexEncoding(settings?.views?.reader?.textEncoding || "auto");
+        } catch {
+            return "auto";
+        }
+    }
+
+    private async getImageDefaultMode(): Promise<"preview" | "hex"> {
+        try {
+            const settings = await loadSettings();
+            const raw = String(settings?.views?.reader?.imageDefaultMode || "preview")
+                .trim()
+                .toLowerCase();
+            return raw === "hex" ? "hex" : "preview";
+        } catch {
+            return "preview";
+        }
+    }
+
+    private binaryPreviewMime(kind: BinaryPreviewKind, name: string, mime: string): string {
+        if (mime && !mime.startsWith("application/octet-stream")) return mime;
+        if (kind === "svg") return "image/svg+xml";
+        if (kind === "pdf") return "application/pdf";
+        if (kind === "image") {
+            const ext = basenameOf(name).toLowerCase();
+            if (/\.png$/.test(ext)) return "image/png";
+            if (/\.jpe?g$/.test(ext)) return "image/jpeg";
+            if (/\.gif$/.test(ext)) return "image/gif";
+            if (/\.webp$/.test(ext)) return "image/webp";
+            if (/\.bmp$/.test(ext)) return "image/bmp";
+            if (/\.avif$/.test(ext)) return "image/avif";
+            return "image/png";
+        }
+        return "application/octet-stream";
+    }
+
+    /** Render current binary bytes into the Interpret surface (image / SVG / PDF / download fallback). */
+    private renderBinaryPreviewSurface(): void {
         const target = this.queryViewerSlotted("[data-render-target]");
-        if (!target) {
-            this.pendingBinaryPreview = file;
-            return;
+        if (!target) return;
+        const kind = this.binaryPreviewKind;
+        const name = this.options.filename || "file";
+        const mime = this.binaryPreviewMime(kind, name, this.currentMimeType);
+        if (this.previewObjectUrl) {
+            try {
+                URL.revokeObjectURL(this.previewObjectUrl);
+            } catch {
+                /* ignore */
+            }
+            this.previewObjectUrl = null;
         }
-        this.pendingBinaryPreview = null;
-        const url = URL.createObjectURL(file);
-        this.assetObjectUrls.push(url);
-        const mime = (file.type || "").toLowerCase();
-        const name = file.name || "file";
-        const safeName = name.replace(/[<>&"]/g, "");
-        if (mime.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i.test(name)) {
-            target.innerHTML = `<img class="view-viewer__share-preview" src="${url}" alt="${safeName}" style="max-width:100%;height:auto" />`;
-        } else if (mime === "application/pdf" || /\.pdf$/i.test(name)) {
-            target.innerHTML = `<iframe class="view-viewer__share-preview" src="${url}" title="${safeName}" style="width:100%;min-height:70vh;border:0"></iframe>`;
+        const blob = new Blob([this.lastGoodBytes], { type: mime });
+        const url = URL.createObjectURL(blob);
+        this.previewObjectUrl = url;
+        target.replaceChildren();
+        if (kind === "svg" || kind === "image") {
+            const img = document.createElement("img");
+            img.className = "view-viewer__share-preview";
+            img.src = url;
+            img.alt = name;
+            img.style.maxWidth = "100%";
+            img.style.height = "auto";
+            target.append(img);
+        } else if (kind === "pdf") {
+            const frame = document.createElement("iframe");
+            frame.className = "view-viewer__share-preview";
+            frame.src = url;
+            frame.title = name;
+            frame.style.width = "100%";
+            frame.style.minHeight = "70vh";
+            frame.style.border = "0";
+            target.append(frame);
         } else {
-            target.innerHTML = `<p>Opened ${safeName} (${file.size} bytes)</p><a href="${url}" download="${safeName}">Download</a>`;
+            const p = document.createElement("p");
+            p.textContent = `Opened ${name} (${this.lastGoodBytes.length} bytes)`;
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = name;
+            a.textContent = "Download";
+            target.append(p, a);
         }
-        this.viewMode = "interpret";
-        this.applyViewSurfaces();
-        this.showMessage(name);
-        void file.arrayBuffer().then((buf) => {
-            this.adoptBytes(new Uint8Array(buf));
-            if (this.viewMode === "hex") this.paintHexFromBytes();
+    }
+
+    /** Image / SVG / PDF / downloadable blob — not markdown ingest. */
+    private async showSharedBinaryPreview(
+        file: File,
+        opts?: {
+            defaultMode?: ViewerDefaultMode;
+            filename?: string;
+            mime?: string;
+            bytes?: Uint8Array;
+            encoding?: TextEncodingMode;
+        }
+    ): Promise<void> {
+        this.binaryPreviewActive = true;
+        this.pendingBinaryPreview = null;
+        const bytes = opts?.bytes ?? new Uint8Array(await file.arrayBuffer().catch(() => new ArrayBuffer(0)));
+        const name = String(opts?.filename || file.name || "file");
+        const mime = String(opts?.mime || file.type || "").toLowerCase();
+        const kind = binaryPreviewKindForDocument({ name, mime, bytes });
+        this.binaryPreviewKind = kind;
+        this.currentMimeType = mime || this.binaryPreviewMime(kind, name, mime);
+        this.options.filename = name;
+        if (kind === "svg" || looksLikeTextMimeOrName(name, mime)) {
+            const enc = normalizeHexEncoding(opts?.encoding || (kind === "svg" ? await this.getTextEncodingMode() : "auto"));
+            this.currentTextEncoding = enc;
+            const text = decodeBytesWithEncoding(bytes, enc);
+            this.adoptTextBody(text, { encoding: enc, bytes });
+            const raw = this.rawEditorEl();
+            if (isRawEditorHost(raw)) {
+                raw.setEncoding(enc, false);
+                raw.value = text;
+            }
+        } else {
+            this.adoptBytes(bytes);
+        }
+        const previewMode = opts?.defaultMode ?? defaultViewerModeForDocument({
+            name,
+            mime: this.currentMimeType,
+            bytes,
+            imageDefaultMode: kind === "image" ? await this.getImageDefaultMode() : "preview"
         });
+        this.renderBinaryPreviewSurface();
+        this.viewMode = previewMode;
+        this.applyViewSurfaces(this.rawEditorEl(), this.queryViewerSlotted("[data-render-target]"));
+        if (previewMode === "hex") this.paintHexFromBytes();
+        if (previewMode === "raw") {
+            const raw = this.rawEditorEl();
+            if (isRawEditorHost(raw)) raw.value = decodeTextBytes(bytes);
+        }
+        this.showMessage(name);
     }
 
     private flushPendingBinaryPreview(): void {
         const file = this.pendingBinaryPreview;
-        if (file) this.showSharedBinaryPreview(file);
+        if (file) void this.showSharedBinaryPreview(file);
     }
 
     private isTextLikeFile(file: File): boolean {
-        if (this.looksLikeBinaryPreviewFile(file)) return false;
-        const name = (file.name || "").toLowerCase();
-        const type = (file.type || "").toLowerCase();
-
-        if (type.startsWith("text/")) return true;
-        if (type.includes("markdown") || type.includes("json") || type.includes("xml")) return true;
-        if (!type) {
-            return [
-                ".md",
-                ".markdown",
-                ".mdown",
-                ".mkd",
-                ".mkdn",
-                ".mdtxt",
-                ".mdtext",
-                ".txt",
-                ".json",
-                ".xml",
-                ".html",
-                ".htm",
-                ".css",
-                ".js",
-                ".ts",
-                ".tsx",
-                ".yml",
-                ".yaml"
-            ].some((ext) => name.endsWith(ext));
-        }
-
-        return [
-            ".md",
-            ".markdown",
-            ".mdown",
-            ".mkd",
-            ".mkdn",
-            ".mdtxt",
-            ".mdtext",
-            ".txt",
-            ".json",
-            ".xml",
-            ".html",
-            ".htm",
-            ".css",
-            ".js",
-            ".ts",
-            ".tsx",
-            ".yml",
-            ".yaml"
-        ].some((ext) => name.endsWith(ext));
+        const name = file.name || "";
+        const type = file.type || "";
+        if (looksLikeRasterImage(name, type) || looksLikePdf(name, type)) return false;
+        if (HEX_ONLY_NAME.test(basenameOf(name))) return false;
+        if (looksLikeSvgDocument(name, type) || looksLikeXmlDocument(name, type)) return true;
+        if (looksLikeMarkdownDocument(name, type) || looksLikeTextMimeOrName(name, type)) return true;
+        return false;
     }
 
     private shouldHandlePaste(e: ClipboardEvent): boolean {
@@ -3842,6 +4192,9 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.options.source = undefined;
         this.options.filename = undefined;
         this.binaryPreviewActive = false;
+        this.binaryPreviewKind = "none";
+        this.currentMimeType = "";
+        this.currentTextEncoding = "auto";
         this.pendingBinaryPreview = null;
         this.pathHistory = [];
         this.pathHistoryIndex = -1;

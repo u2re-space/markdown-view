@@ -7,11 +7,33 @@
  * of the viewer pipeline.
  */
 import { ensureViewportTracking } from "@fest-lib/dom";
-import { createHexEditorHost, isHexEditorHost, bytesAreUtf8Text, bytesToLatin1, latin1ToBytes } from "@fest-lib/fl-ui/markdown/hex-editor";
+import {
+    createHexEditorHost,
+    isHexEditorHost,
+    bytesAreUtf8Text,
+    bytesToLatin1,
+    latin1ToBytes,
+    decodeBytesWithEncoding,
+    encodeTextWithEncoding,
+    normalizeHexEncoding,
+    HEX_TEXT_ENCODINGS
+} from "@fest-lib/fl-ui/markdown/hex-editor";
 import { createRawEditorHost, isRawEditorHost } from "@fest-lib/fl-ui/markdown/raw-editor";
 import { H } from "@fest-lib/lure";
 
-export { createHexEditorHost, isHexEditorHost, createRawEditorHost, isRawEditorHost, bytesAreUtf8Text, bytesToLatin1, latin1ToBytes };
+export {
+    createHexEditorHost,
+    isHexEditorHost,
+    createRawEditorHost,
+    isRawEditorHost,
+    bytesAreUtf8Text,
+    bytesToLatin1,
+    latin1ToBytes,
+    decodeBytesWithEncoding,
+    encodeTextWithEncoding,
+    normalizeHexEncoding,
+    HEX_TEXT_ENCODINGS
+};
 
 const FRAME_TAG = "cw-markdown-view-frame";
 
