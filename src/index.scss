@@ -2622,11 +2622,15 @@
         }
 
         .content>.view-settings {
-            flex: 1 1 auto;
+            flex-grow: 1;
+            flex-shrink: 0;
+            flex-basis: stretch;
             min-block-size: 0;
             align-self: stretch;
             padding: 0px;
             margin: 0px;
+            inset: 0px;
+            position: relative;
         }
 
         .content,
