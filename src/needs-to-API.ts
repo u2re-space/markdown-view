@@ -50,6 +50,7 @@ import {
 import { loadSettings } from "com/config/Settings";
 import { scheduleIdle } from "fl-ui/explorer/utils";
 import { sendViewProtocolMessage } from "com/core/UniformViewTransport";
+import { routeCapacitorAppLink } from "boot/capacitor-app-link";
 import { inferCwspSkuFromLocation, publicHrefForSku, shouldHandoffViewToSibling, stashSkuHandoff, takeSkuHandoff } from "com/config/ecosystem-skus";
 import { dataUrlToFile, isAndroidLocalShareUri } from "com/routing/channel/sku-ingress";
 import {
@@ -4449,9 +4450,21 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 virtualPath?: string;
                 directory?: boolean | string | number;
                 hasFile?: boolean | string | number;
+                appLink?: boolean | string | number;
                 stashedAt?: number | string;
             };
             const stashedAt = Number(echo.stashedAt || 0) || 0;
+            const appLinkFlag =
+                echo.appLink === true || echo.appLink === "true" || echo.appLink === 1 || echo.appLink === "1";
+            const appLinkUrl = String(echo.url || echo.uri || "").trim();
+            if (appLinkFlag && appLinkUrl) {
+                await invokeCwsPlatformIPC({
+                    channel: "launcher:ack-share",
+                    payload: stashedAt ? { stashedAt } : {}
+                }).catch(() => null);
+                await routeCapacitorAppLink(appLinkUrl);
+                return;
+            }
             const fileText = String(echo.content || "").trim();
             if (!echo.text && !echo.title && !echo.name && !echo.url && echo.hasFile == null && !fileText && !echo.hex) {
                 return;
