@@ -41,7 +41,8 @@ import {
     isHexEditorHost,
     isRawEditorHost,
     latin1ToBytes,
-    normalizeHexEncoding
+    normalizeHexEncoding,
+    normalizeRawInputMode
 } from "./ts/Viewer";
 import {
     createNativeStorageDocument,
@@ -58,7 +59,7 @@ import {
     writeNativeStorageFile,
     writeNativeStorageUri,
 } from "fl-ui/explorer/storage-bridge";
-import { loadSettings } from "com/config/Settings";
+import { loadSettings, saveSettings } from "com/config/Settings";
 import { scheduleIdle } from "fl-ui/explorer/utils";
 import { sendViewProtocolMessage } from "com/core/UniformViewTransport";
 import { routeCapacitorAppLink } from "boot/capacitor-app-link";
@@ -242,6 +243,8 @@ interface ViewerState {
     scrollPosition?: number;
     base64Origin?: SerializedBase64Origin;
     compressionOrigin?: CompressionOrigin;
+    /** WHY: distinguish a saved empty document from a fresh default document on reload. */
+    emptyDocument?: boolean;
 }
 
 const STORAGE_KEY = "rs-viewer-state";
@@ -716,6 +719,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private pasteController: AbortController | null = null;
     private menuController: AbortController | null = null;
     private documentOpenListener: ((ev: Event) => void) | null = null;
+    private settingsSavedListener: ((ev: Event) => void) | null = null;
     private shareIntentListener: ((ev: Event) => void) | null = null;
     private visibilityOpenListener: (() => void) | null = null;
     private pageHideListener: (() => void) | null = null;
@@ -853,10 +857,11 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
 
         /* WHY: applyRouteParams (share / SKU handoff) must win over the last saved document. */
         const savedState = this.stateManager.load();
+        const savedEmpty = Boolean(savedState?.emptyDocument && !String(savedState?.content || "").trim());
         const savedBody = String(savedState?.content || "").trim();
-        const initial = String(options.initialContent || savedBody || DEFAULT_CONTENT);
-        this.lastGoodBody = initial.trim() ? initial : DEFAULT_CONTENT;
-        this.lastGoodBytes = new TextEncoder().encode(this.lastGoodBody);
+        const initial = String(options.initialContent || (savedEmpty ? "" : savedBody) || (savedEmpty ? "" : DEFAULT_CONTENT));
+        this.lastGoodBody = savedEmpty ? "" : initial.trim() ? initial : DEFAULT_CONTENT;
+        this.userClearedDocument = savedEmpty;
         this.contentRef.value = this.lastGoodBody;
         if (!options.filename && savedState?.filename) this.options.filename = savedState.filename;
         if (!options.source && savedState?.source && !isIngressSourceToken(savedState.source)) {
@@ -1057,7 +1062,6 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.binaryPreviewKind = "none";
         this.currentMimeType = "";
         this.pendingBinaryPreview = null;
-        if (!String(body || "").trim()) return;
         if (body.length > 0 && textIngressLooksCorrupt(body)) {
             /* WHY: warning markdown used to replace lastGoodBytes — HEX then showed the warning. */
             const name = String(filename || "");
@@ -1101,6 +1105,15 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 : "interpret");
         this.viewMode = defaultMode;
         this.setContent(body, filename, source ?? undefined);
+        if (!String(body || "").trim()) {
+            /* WHY: a real zero-byte/blank file must show an empty editor, not keep previous lastGoodBody. */
+            this.userClearedDocument = true;
+            this.lastGoodBody = body;
+            this.lastGoodBytes = sourceBytes ?? encodeTextWithEncoding(body, this.currentTextEncoding);
+            this.preferByteSave = false;
+            this.contentRef.value = body;
+            this.repaintMarkdown();
+        }
         const raw = this.rawEditorEl();
         if (isRawEditorHost(raw)) {
             raw.setEncoding(this.currentTextEncoding, false);
@@ -3287,6 +3300,28 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         }
     }
 
+    #onRawInputModeChange = (ev: Event): void => {
+        const detail = (ev as CustomEvent<{ inputMode?: string }>).detail;
+        const mode = normalizeRawInputMode(detail?.inputMode);
+        void saveSettings({ views: { reader: { inputMode: mode } } } as any).catch(() => undefined);
+    };
+
+    private applyReaderInputMode(mode: string): void {
+        const raw = this.rawEditorEl();
+        if (isRawEditorHost(raw) && typeof raw.setInputMode === "function") {
+            raw.setInputMode(mode, false);
+        }
+    }
+
+    private async syncReaderInputModeFromSettings(): Promise<void> {
+        try {
+            const settings = await loadSettings();
+            this.applyReaderInputMode(normalizeRawInputMode(settings?.views?.reader?.inputMode));
+        } catch {
+            /* settings unavailable */
+        }
+    }
+
     #onRawEncodingChange = (ev: Event): void => {
         const detail = (ev as CustomEvent<{ encoding?: string }>).detail;
         const enc = normalizeHexEncoding(detail?.encoding);
@@ -3442,7 +3477,9 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             if (!marker.__cwspRawEncodingBound) {
                 marker.__cwspRawEncodingBound = true;
                 rawHost.addEventListener("cwsp-raw-encoding-change", this.#onRawEncodingChange as EventListener);
+                rawHost.addEventListener("cwsp-raw-input-mode-change", this.#onRawInputModeChange as EventListener);
             }
+            void this.syncReaderInputModeFromSettings();
             const noticeMarker = rawHost as HTMLElement & { __cwspRawEventsBound?: boolean };
             if (!noticeMarker.__cwspRawEventsBound) {
                 noticeMarker.__cwspRawEventsBound = true;
@@ -4387,12 +4424,19 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         const host = this.rawEditorEl();
         if (isRawEditorHost(host)) {
             const next = host.value;
-            /* INVARIANT: never replace a loaded buffer with an empty raw host. */
+            /* INVARIANT: never replace a loaded buffer with an empty host unless the user edited it empty. */
             if (!String(next).trim() && String(cur).trim()) {
+                if (!this.rawEditorDirty) {
+                    this.rawEditorDirty = false;
+                    return cur;
+                }
+                this.contentRef.value = next;
+                this.userClearedDocument = true;
                 this.rawEditorDirty = false;
-                return cur;
+                return next;
             }
             if (next !== cur) this.contentRef.value = next;
+            if (String(next).trim()) this.userClearedDocument = false;
             this.rawEditorDirty = false;
             return next;
         }
@@ -4400,10 +4444,17 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         if (source) {
             const next = source instanceof HTMLTextAreaElement ? source.value : (source.textContent || "");
             if (!String(next).trim() && String(cur).trim()) {
+                if (!this.rawEditorDirty) {
+                    this.rawEditorDirty = false;
+                    return cur;
+                }
+                this.contentRef.value = next;
+                this.userClearedDocument = true;
                 this.rawEditorDirty = false;
-                return cur;
+                return next;
             }
             if (next !== cur) this.contentRef.value = next;
+            if (String(next).trim()) this.userClearedDocument = false;
             this.rawEditorDirty = false;
             return next;
         }
@@ -5418,7 +5469,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             }
             return true;
         }
-        if (!String(body || "").trim()) return false;
+        if (!String(body || "").trim() && bytes.length > 0) return false;
         this.ingestOpenedMarkdownBody(body, name || file.name, source ?? null, defaultMode, textEncoding, bytes);
         return true;
     }
@@ -5734,7 +5785,8 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             filename: this.options.filename,
             source: this.persistableSource(),
             base64Origin: this.serializeBase64Origin(),
-            compressionOrigin: this.serializeCompressionOrigin()
+            compressionOrigin: this.serializeCompressionOrigin(),
+            emptyDocument: this.userClearedDocument && !content.trim()
         });
     }
 
@@ -6262,6 +6314,18 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this._sheet ??= loadAsAdopted(style) as CSSStyleSheet;
         this.applyCustomStyles();
         void this.markdownSettingsPromise;
+        if (!this.settingsSavedListener) {
+            this.settingsSavedListener = (ev: Event): void => {
+                const detail = (ev as CustomEvent<{ settings?: { views?: { reader?: { inputMode?: string } } } }>).detail;
+                if (detail?.settings) {
+                    this.applyReaderInputMode(normalizeRawInputMode(detail.settings.views?.reader?.inputMode));
+                } else {
+                    void this.syncReaderInputModeFromSettings();
+                }
+            };
+            globalThis.addEventListener("cwsp-settings-saved", this.settingsSavedListener as EventListener);
+        }
+        void this.syncReaderInputModeFromSettings();
         this.flushPendingBinaryPreview();
         this.isViewVisible = true;
         this.refreshDocumentTheme();
@@ -6295,6 +6359,10 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         if (this.pageHideListener) {
             window.removeEventListener("pagehide", this.pageHideListener);
             this.pageHideListener = null;
+        }
+        if (this.settingsSavedListener) {
+            globalThis.removeEventListener("cwsp-settings-saved", this.settingsSavedListener as EventListener);
+            this.settingsSavedListener = null;
         }
         this.windowDnDController?.abort();
         this.windowDnDController = null;

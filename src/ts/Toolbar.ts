@@ -6,7 +6,7 @@
 import { H } from "@fest-lib/lure";
 
 export function createViewerPathBar(): HTMLElement {
-    return H`
+    const bar = H`
         <div
             class="view-viewer__pathbar"
             data-viewer-pathbar
@@ -40,6 +40,12 @@ export function createViewerPathBar(): HTMLElement {
             </div>
         </div>
     ` as HTMLElement;
+    const pathInput = bar.querySelector<HTMLInputElement>("[data-viewer-path]");
+    if (pathInput) {
+        pathInput.setAttribute("inputmode", "url");
+        pathInput.inputMode = "url";
+    }
+    return bar;
 }
 
 export function createViewerViewTabs(): HTMLElement {
