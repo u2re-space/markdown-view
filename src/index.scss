@@ -1204,6 +1204,11 @@
         display: none !important;
     }
 
+    .view-viewer__menu .view-viewer__btn[hidden],
+    .view-viewer__tabs .view-viewer__btn[hidden] {
+        display: none !important;
+    }
+
     .view-viewer__menu .view-viewer__btn {
         inline-size: 100%;
         justify-content: flex-start;

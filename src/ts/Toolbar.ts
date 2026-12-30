@@ -62,6 +62,10 @@ export function createViewerViewTabs(): HTMLElement {
                 <ui-icon class="view-viewer__toolbar-icon" icon="file-md" icon-style="duotone" size="20" aria-hidden="true"></ui-icon>
                 <span>markdown / interpret</span>
             </button>
+            <button class="view-viewer__btn" data-action="set-view-mode" data-view-mode="original" type="button" role="tab" aria-selected="false" title="Original base64 source or parent document" hidden>
+                <ui-icon class="view-viewer__toolbar-icon" icon="code" icon-style="duotone" size="20" aria-hidden="true"></ui-icon>
+                <span>base64 / original</span>
+            </button>
         </div>
     ` as HTMLElement;
 }
@@ -123,6 +127,18 @@ export function createViewerMenu(): HTMLElement {
             <button class="view-viewer__btn" data-action="save" type="button" role="menuitem" title="Save to the path bar target, or pick a file">
                 <ui-icon class="view-viewer__toolbar-icon" icon="floppy-disk" icon-style="duotone" size="20" aria-hidden="true"></ui-icon>
                 <span>Save</span>
+            </button>
+            <button class="view-viewer__btn" data-action="save-encoded" type="button" role="menuitem" title="Save current content encoded as base64 / data URL">
+                <ui-icon class="view-viewer__toolbar-icon" icon="floppy-disk" icon-style="duotone" size="20" aria-hidden="true"></ui-icon>
+                <span>Save Base64</span>
+            </button>
+            <button class="view-viewer__btn" data-action="save-source" type="button" role="menuitem" hidden title="Save the source document with the updated inline base64">
+                <ui-icon class="view-viewer__toolbar-icon" icon="floppy-disk" icon-style="duotone" size="20" aria-hidden="true"></ui-icon>
+                <span>Save Source As…</span>
+            </button>
+            <button class="view-viewer__btn" data-action="save-compressed" type="button" role="menuitem" hidden title="Save recompressed file as a new file">
+                <ui-icon class="view-viewer__toolbar-icon" icon="floppy-disk" icon-style="duotone" size="20" aria-hidden="true"></ui-icon>
+                <span>Save Compressed As…</span>
             </button>
             <button class="view-viewer__btn" data-action="select-all" type="button" role="menuitem" title="Select all in the editor">
                 <ui-icon class="view-viewer__toolbar-icon" icon="selection-all" icon-style="duotone" size="20" aria-hidden="true"></ui-icon>

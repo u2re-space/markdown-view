@@ -20,5 +20,10 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC"
+  "license": "ISC",
+  "dependencies": {
+    "brotli": "^2.2.0",
+    "bzip2-wasm": "^1.0.1",
+    "fflate": "^0.8.4"
+  }
 }

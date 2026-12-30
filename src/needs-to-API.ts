@@ -7,7 +7,7 @@
  *   `__content` wrapping `<slot name="raw">` + default `<slot>`); light DOM = raw editor host + prose `[data-render-target]`.
  */
 
-import { H, normalizeDataAsset, parseDataUrl, isBase64Like, decodeBase64ToBytes, openDirectory, provide, defineElement, getDir, normalizePath, isVirtualFsPath, matchMappedRoot, pickAssetDirectory, mountPickedDirectory, observeFileSystemHandle, findEntryRelPath, relPathCandidates, provideBoundRelative, resolveFileUnderDirectory, indexDirectoryFiles, originalRelFromRef, isMarkdownRelativeRef, writeFile } from "@fest-lib/lure";
+import { H, normalizeDataAsset, parseDataUrl, isBase64Like, decodeBase64ToBytes, encodeBytesToBase64, openDirectory, provide, defineElement, getDir, normalizePath, isVirtualFsPath, matchMappedRoot, pickAssetDirectory, mountPickedDirectory, observeFileSystemHandle, findEntryRelPath, relPathCandidates, provideBoundRelative, resolveFileUnderDirectory, indexDirectoryFiles, originalRelFromRef, isMarkdownRelativeRef, writeFile } from "@fest-lib/lure";
 import { pickMarkdownFile, pickSidecarDirectoryFiles, saveMarkdownBlob, saveMarkdownDocument, writeMarkdownToHandle } from "@fest-lib/lure/markdown-assets";
 import { ref, affected } from "@fest-lib/object";
 import {
@@ -83,6 +83,12 @@ import {
     resolveViewerColorSchemePreference,
     resolveViewerOptionsColorScheme
 } from "./theme";
+import {
+    compressDocumentBytes,
+    decompressDocumentBytes,
+    detectDocumentCompression,
+    type DocumentCompressionFormat
+} from "./ts/compression";
 
 // Import fest/fl-ui (e.g. shared markdown utilities elsewhere)
 import "@fest-lib/icon";
@@ -234,12 +240,14 @@ interface ViewerState {
     /** Path-bar target; restored after restart unless a route/handoff source wins. */
     source?: string;
     scrollPosition?: number;
+    base64Origin?: SerializedBase64Origin;
+    compressionOrigin?: CompressionOrigin;
 }
 
 const STORAGE_KEY = "rs-viewer-state";
 const DEFAULT_CONTENT = `# This is content`;
 /** Interpret must not paint Latin1 as markdown. Image/PDF preview still uses interpret. */
-const HEX_ONLY_NAME = /\.(?:bin|dat|wasm|spv|zip|7z|gz|so|apk|exe|dll|class|o|woff2?)$/i;
+const HEX_ONLY_NAME = /\.(?:bin|dat|wasm|spv|zip|7z|gz|svgz|so|apk|exe|dll|class|o|woff2?)$/i;
 
 type ViewerDefaultMode = "interpret" | "raw" | "hex";
 type BinaryPreviewKind = "none" | "image" | "svg" | "pdf" | "binary";
@@ -250,7 +258,7 @@ const SVG_NAME_RE = /\.svg(?:$|[?#])/i;
 const XML_NAME_RE = /\.xml(?:$|[?#])/i;
 const RASTER_IMAGE_NAME_RE = /\.(?:png|jpe?g|gif|webp|bmp|ico|avif|jxl|tiff?|heic|heif)(?:$|[?#])/i;
 const PDF_NAME_RE = /\.pdf(?:$|[?#])/i;
-const CODE_TEXT_NAME_RE = /\.(?:txt|text|mdx|html?|xhtml|css|scss|sass|less|json|jsonc|json5|xml|svg|ya?ml|toml|ini|cfg|conf|env|log|csv|tsv|tsx?|jsx?|mjs|cjs|mts|cts|vue|svelte|py|rb|go|rs|java|kt|kts|swift|c|cc|cpp|cxx|h|hpp|cs|php|sh|bash|zsh|fish|sql|graphql|gql|proto|dockerfile|makefile|cmake|gradle|lua|r|dart|scala|clj|ex|exs|erl|hs|ml|fs|pl|pm|vim|patch|diff|rst|tex|bat|ps1)(?:$|[?#])/i;
+const CODE_TEXT_NAME_RE = /\.(?:txt|text|mdx|html?|xhtml|css|scss|sass|less|json|jsonc|json5|xml|svg|ya?ml|toml|ini|cfg|conf|env|log|csv|tsv|tsx?|jsx?|mjs|cjs|mts|cts|vue|svelte|py|rb|go|rs|java|kt|kts|swift|c|cc|cpp|cxx|h|hpp|cs|php|sh|bash|zsh|fish|sql|graphql|gql|proto|dockerfile|makefile|cmake|gradle|lua|r|dart|scala|clj|ex|exs|erl|hs|ml|fs|pl|pm|vim|patch|diff|rst|tex|bat|ps1|b64|base64)(?:$|[?#])/i;
 
 const basenameOf = (raw: string): string => {
     const clean = String(raw || "").split(/[?#]/)[0] || "";
@@ -413,6 +421,232 @@ const toFetchableMarkdownUrl = (candidate: string): string => {
     }
 };
 
+type Base64Alphabet = "base64" | "base64url";
+
+type Base64Format =
+    | { kind: "data"; prefix: string; isBase64: boolean; alphabet: Base64Alphabet; mime: string }
+    | { kind: "raw"; leading: string; trailing: string; alphabet: Base64Alphabet };
+
+type ParsedBase64Document = {
+    bytes: Uint8Array;
+    mime: string;
+    format: Base64Format;
+    decodedName: string;
+    sourceText: string;
+};
+
+type CompressionOrigin = {
+    format: DocumentCompressionFormat;
+    decodedName: string;
+    sourceName?: string;
+    entryName?: string;
+};
+
+type InlineBase64Parent = {
+    content: string;
+    sourceUrl: string | null;
+    optionsSource: string | undefined;
+    filename: string | undefined;
+    viewMode: "raw" | "hex" | "interpret" | "original";
+    textEncoding: TextEncodingMode;
+    preferByteSave: boolean;
+    rememberedSaveHandle: FileSystemFileHandle | null;
+    rememberedNativeWriteUri: string | null;
+    /** WHY: inline fragments inside a compressed parent must recompress when saving/returning. */
+    compressionOrigin?: CompressionOrigin | null;
+    binaryPreviewActive?: boolean;
+    binaryPreviewKind?: BinaryPreviewKind;
+    currentMimeType?: string;
+    /** WHY: opening a fragment from a standalone base64 source can restore its original view on Back. */
+    restoreBase64Origin?: Base64Origin;
+};
+
+type Base64Origin =
+    | {
+          kind: "standalone";
+          format: Base64Format;
+          decodedName: string;
+          sourceName?: string;
+          sourceText?: string;
+      }
+    | {
+          kind: "inline";
+          format: Base64Format;
+          parent: InlineBase64Parent;
+          start: number;
+          end: number;
+          decodedName: string;
+          sourceName?: string;
+      };
+
+type SerializedInlineBase64Parent = Omit<
+    InlineBase64Parent,
+    "rememberedSaveHandle" | "rememberedNativeWriteUri" | "restoreBase64Origin"
+>;
+type SerializedBase64Origin =
+    | {
+          kind: "standalone";
+          format: Base64Format;
+          decodedName: string;
+          sourceName?: string;
+          sourceText?: string;
+      }
+    | {
+          kind: "inline";
+          format: Base64Format;
+          parent: SerializedInlineBase64Parent;
+          start: number;
+          end: number;
+          decodedName: string;
+          sourceName?: string;
+      };
+
+const detectBase64Alphabet = (value: string): Base64Alphabet =>
+    /[-_]/.test(value) && !/[+/]/.test(value) ? "base64url" : "base64";
+
+const extensionForMime = (mime: string): string => {
+    const type = String(mime || "").toLowerCase().split(";")[0].trim();
+    const map: Record<string, string> = {
+        "text/plain": "txt",
+        "text/markdown": "md",
+        "text/html": "html",
+        "text/css": "css",
+        "application/json": "json",
+        "application/xml": "xml",
+        "text/xml": "xml",
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+        "image/gif": "gif",
+        "image/svg+xml": "svg",
+        "application/pdf": "pdf"
+    };
+    if (map[type]) return map[type];
+    const slash = type.indexOf("/");
+    if (slash <= 0 || slash >= type.length - 1) return "bin";
+    let subtype = type.slice(slash + 1);
+    if (subtype.includes("+")) subtype = subtype.split("+")[0];
+    return subtype || "bin";
+};
+
+const mimeFromDecodedBytes = (bytes: Uint8Array): string => {
+    const n = bytes.length;
+    if (looksLikeSvgDocument("", "", bytes)) return "image/svg+xml";
+    if (n >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+    if (n >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+    if (n >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return "image/gif";
+    if (n >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46) return "image/webp";
+    if (n >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) return "image/bmp";
+    if (n >= 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) return "application/pdf";
+    if (bytesLookTextual(bytes)) return "text/plain";
+    return "application/octet-stream";
+};
+
+const TEXT_SOURCE_EXT_RE = /\.(?:txt|text|md|markdown|log|csv|json|xml|ya?ml|html?|css|jsx?|tsx?|py|rb|go|rs|java|kt|kts|swift|c|cc|cpp|cxx|h|hpp|cs|php|sh|bash|zsh|fish|sql|graphql|gql|proto|vue|svelte|lua|r|dart|scala|clj|ex|exs|erl|hs|ml|fs|pl|pm|vim|patch|diff|rst|tex|bat|ps1)$/i;
+
+/**
+ * Name the decoded payload after its actual MIME. WHY: a base64 `.txt` file can decode
+ * to PNG/SVG/binary; keeping the `.txt` name made the viewer force text mode and fail.
+ */
+const suggestDecodedBase64Name = (nameHint: string | undefined | null, mime: string): string => {
+    const hint = basenameOf(String(nameHint || ""));
+    const ext = extensionForMime(mime);
+    if (!hint) return `decoded.${ext}`;
+    const wrapper = /\.(?:b64|base64)$/i;
+    const hasWrapper = wrapper.test(hint);
+    const stripped = hasWrapper ? hint.replace(wrapper, "") : hint;
+    const existing = (stripped.match(/\.([A-Za-z0-9]+)$/)?.[1] || "").toLowerCase();
+    const lowerMime = String(mime || "").toLowerCase();
+    const plainText = ext === "txt" && !lowerMime.includes("svg");
+    if (plainText) {
+        if (existing && TEXT_SOURCE_EXT_RE.test(`.${existing}`)) return hasWrapper ? stripped : hint;
+        return `${stripped.replace(/\.[^.]+$/, "")}.${ext}`;
+    }
+    if (existing === ext) return stripped;
+    const base = stripped.replace(/\.[^.]+$/, "") || "decoded";
+    return `${base}.${ext}`;
+};
+
+const parseEncodedDocument = (
+    rawText: string,
+    nameHint?: string | null,
+    opts?: { forceBase64?: boolean }
+): ParsedBase64Document | null => {
+    const original = String(rawText ?? "").replace(/^\uFEFF/, "");
+    const trimmed = original.trim();
+    if (!trimmed) return null;
+    if (/^data:/i.test(trimmed)) {
+        const parsed = parseDataUrl(trimmed);
+        if (!parsed) return null;
+        const comma = trimmed.indexOf(",");
+        if (comma < 0) return null;
+        const prefix = trimmed.slice(0, comma + 1);
+        const format: Base64Format = {
+            kind: "data",
+            prefix,
+            isBase64: parsed.isBase64,
+            alphabet: "base64",
+            mime: parsed.mimeType
+        };
+        let bytes: Uint8Array;
+        if (parsed.isBase64) {
+            const compact = parsed.data.replace(/\s+/g, "");
+            if (!compact) return null;
+            const alphabet = detectBase64Alphabet(compact);
+            format.alphabet = alphabet;
+            try {
+                bytes = decodeBase64ToBytes(compact, { alphabet, lastChunkHandling: "loose" });
+            } catch {
+                return null;
+            }
+        } else {
+            let text = parsed.data;
+            try {
+                text = decodeURIComponent(text);
+            } catch {
+                /* keep raw payload */
+            }
+            bytes = new TextEncoder().encode(text);
+        }
+        const mime = (parsed.mimeType || mimeFromDecodedBytes(bytes)).trim() || "application/octet-stream";
+        return {
+            bytes,
+            mime,
+            format,
+            decodedName: suggestDecodedBase64Name(nameHint, mime),
+            sourceText: original
+        };
+    }
+    const compact = trimmed.replace(/[\r\n\t]/g, "");
+    if (!compact || /\s/.test(compact)) return null;
+    if (!/^[A-Za-z0-9+/=_-]+$/.test(compact)) return null;
+    if (compact.length < 8 || compact.length % 4 === 1) return null;
+    const alphabet = detectBase64Alphabet(compact);
+    let bytes: Uint8Array;
+    try {
+        bytes = decodeBase64ToBytes(compact, { alphabet, lastChunkHandling: "loose" });
+    } catch {
+        return null;
+    }
+    if (!bytes.length) return null;
+    const textual = bytesLookTextual(bytes);
+    const force = Boolean(opts?.forceBase64) || /\.(?:b64|base64)$/i.test(basenameOf(String(nameHint || "")));
+    if (!force && !textual) {
+        const strong = /[=+/_-]/.test(compact) || (compact.length >= 24 && /\d/.test(compact));
+        if (!strong) return null;
+    }
+    const mime = mimeFromDecodedBytes(bytes);
+    const leading = original.match(/^\s*/)?.[0] ?? "";
+    const trailing = original.match(/\s*$/)?.[0] ?? "";
+    return {
+        bytes,
+        mime,
+        format: { kind: "raw", leading, trailing, alphabet },
+        decodedName: suggestDecodedBase64Name(nameHint, mime),
+        sourceText: original
+    };
+};
+
 // ============================================================================
 // VIEWER OPTIONS
 // ============================================================================
@@ -506,7 +740,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private boundMountRoot: string | null = null;
     private boundDirectory: FileSystemDirectoryHandle | null = null;
     /** INVARIANT: RAW `pre > code` is the draft; flush before copy / save / render. */
-    private viewMode: "raw" | "hex" | "interpret" = "interpret";
+    private viewMode: "raw" | "hex" | "interpret" | "original" = "interpret";
     private rawEditorDirty = false;
     private hexEditorDirty = false;
     private lastGoodBytes = new Uint8Array(0);
@@ -516,6 +750,13 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private paintingRaw = false;
     private rememberedSaveHandle: FileSystemFileHandle | null = null;
     private rememberedNativeWriteUri: string | null = null;
+    /** Encoded-source provenance for base64/data-URL documents (standalone file or inline fragment). */
+    private base64Origin: Base64Origin | null = null;
+    private compressionOrigin: CompressionOrigin | null = null;
+    /** WHY: keep a decompression error visible instead of overwriting it with generic "unsupported". */
+    private compressionOpenError: string | null = null;
+    private inlineParentStack: InlineBase64Parent[] = [];
+    private payloadEditedSinceOrigin = false;
     /** Share/launch sidecar images keyed by basename and relative name. */
     private sidecarAssets = new Map<string, File>();
     private assetObjectUrls: string[] = [];
@@ -621,6 +862,23 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         if (!options.source && savedState?.source && !isIngressSourceToken(savedState.source)) {
             this.sourceUrl = this.normalizeSourceUrl(savedState.source);
             this.options.source = savedState.source;
+        }
+        if (savedState?.base64Origin) {
+            const savedOrigin = savedState.base64Origin;
+            if (savedOrigin.kind === "inline") {
+                const parent: InlineBase64Parent = {
+                    ...savedOrigin.parent,
+                    rememberedSaveHandle: null,
+                    rememberedNativeWriteUri: null
+                };
+                this.inlineParentStack = [parent];
+                this.base64Origin = { ...savedOrigin, parent };
+            } else {
+                this.base64Origin = { ...savedOrigin };
+            }
+        }
+        if (savedState?.compressionOrigin) {
+            this.compressionOrigin = { ...savedState.compressionOrigin };
         }
         this.applyRouteParams(options.params);
     }
@@ -859,7 +1117,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     }
 
     /** Capacitor `document:load` → preview / hex bytes / markdown. */
-    private applyCapacitorLoadedDocument(
+    private async applyCapacitorLoadedDocument(
         doc: {
             content: string;
             name: string;
@@ -870,28 +1128,65 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             virtualPath?: string;
         },
         filename?: string
-    ): void {
+    ): Promise<void> {
+        this.clearBase64Context();
         const source = doc.virtualPath || doc.uri || null;
-        const file = fileFromCapacitorDocument({
+        const docName = filename || doc.name;
+        let file = fileFromCapacitorDocument({
             content: doc.content,
-            name: filename || doc.name,
+            name: docName,
             mime: doc.mime || "application/octet-stream",
             hex: doc.hex,
             binary: doc.binary,
             uri: doc.uri,
             virtualPath: doc.virtualPath
         });
+        const compressedByName = Boolean(detectDocumentCompression(new Uint8Array(0), docName));
+        /* WHY: older bridge paths could UTF-8 decode .svgz as image/svg+xml text; re-read raw bytes when possible. */
+        if (compressedByName && !doc.hex && doc.uri) {
+            try {
+                const raw = await readNativeStorageUri(doc.uri);
+                if (raw) {
+                    const rawBytes = new Uint8Array(await raw.arrayBuffer());
+                    if (rawBytes.length) {
+                        file = new File([rawBytes], docName, { type: doc.mime || "application/octet-stream" });
+                    }
+                }
+            } catch {
+                /* keep original file */
+            }
+        }
         const asBinary =
             Boolean(doc.hex || doc.binary)
-            || looksLikePreviewableBinary({ name: filename || doc.name, type: doc.mime });
+            || looksLikePreviewableBinary({ name: docName, type: doc.mime })
+            || compressedByName;
         if (asBinary && file) {
-            void this.paintSharedIngressFile(file, filename || doc.name, source);
+            await this.paintSharedIngressFile(file, filename || doc.name, source);
             this.rememberOpenedWriteBack(doc.uri || null, doc.virtualPath || null);
             if (source) this.syncOpenedPath(source);
             return;
         }
         const name = filename || doc.name;
-        const bytes = new TextEncoder().encode(String(doc.content || ""));
+        const rawContent = String(doc.content || "");
+        const parsedBase64 = parseEncodedDocument(rawContent, name);
+        if (parsedBase64) {
+            const origin: Base64Origin = {
+                kind: "standalone",
+                format: parsedBase64.format,
+                decodedName: parsedBase64.decodedName,
+                sourceName: name,
+                sourceText: parsedBase64.sourceText
+            };
+            await this.openDecodedBase64Document(parsedBase64, {
+                source,
+                filename: parsedBase64.decodedName,
+                origin
+            });
+            this.rememberOpenedWriteBack(doc.uri || null, doc.virtualPath || null);
+            if (source) this.syncOpenedPath(source);
+            return;
+        }
+        const bytes = new TextEncoder().encode(rawContent);
         const preferred = defaultViewerModeForDocument({
             name,
             mime: doc.mime || "",
@@ -1036,7 +1331,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
 
     /** Syncs raw/hex/interpret layout. `data-raw` stays for existing CSS; hex uses `data-view-mode`. */
     private syncViewerViewMode(): void {
-        const raw = this.viewMode === "raw";
+        const raw = this.viewMode === "raw" || this.viewMode === "original";
         const hex = this.viewMode === "hex";
         const shell = this.element;
         if (shell?.classList.contains("cw-view-viewer-shell")) {
@@ -1063,10 +1358,17 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         if (this.element) roots.push(this.element);
         if (this.slotProjectingHost) roots.push(this.slotProjectingHost);
         const hexOnly = this.isHexOnlyDocument();
+        const hasOriginal = Boolean(this.base64Origin);
         for (const root of roots) {
             root.querySelectorAll<HTMLButtonElement>("[data-viewer-tabs] [data-action='set-view-mode']").forEach((btn) => {
                 const mode = btn.dataset.viewMode;
                 const on = mode === this.viewMode;
+                if (mode === "original") {
+                    btn.hidden = !hasOriginal;
+                    btn.disabled = !hasOriginal;
+                    btn.setAttribute("aria-selected", on ? "true" : "false");
+                    return;
+                }
                 btn.setAttribute("aria-selected", on ? "true" : "false");
                 const disableInterpret = hexOnly && mode === "interpret" && !this.binaryPreviewActive;
                 btn.disabled = disableInterpret;
@@ -1208,6 +1510,8 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 if (this.rawEditorDirty && this.rawEditorHasFocus(rawTarget)) {
                     return;
                 }
+                /* WHY: original mode shows encoded source / parent doc, not decoded raw text. */
+                if (this.viewMode === "original") return;
                 const lang = languageFromFilename(this.options.filename || this.sourceUrl || "");
                 if (isRawEditorHost(rawTarget)) {
                     this.paintingRaw = true;
@@ -1604,6 +1908,8 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 && (/^(?:content|file):/i.test(rawSrc) || /^\/(?:sdcard|saf)(?:\/|$)/i.test(src))
             ) {
                 void this.openMarkdownFromUrl(rawSrc, filenameParam ? String(filenameParam) : undefined);
+            } else if (/^data:/i.test(rawSrc)) {
+                void this.openMarkdownFromUrl(rawSrc, filenameParam ? String(filenameParam) : undefined);
             } else if (isVirtualFsPath(src) || /^\/assets(?:\/|$)/i.test(src) || /^\/(?:sdcard|saf)(?:\/|$)/i.test(src) || /^(?:content|file):/i.test(rawSrc)) {
             /* WHY: `/assets/` is not OPFS. provide() fetches same-origin; without this the window stayed on DEFAULT_CONTENT. */
                 void (async () => {
@@ -1663,6 +1969,878 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
 
     private isUnsafeProtocol(value: string): boolean {
         return /^(?:javascript|vbscript|data:text\/html)/i.test((value || "").trim());
+    }
+
+    private clearBase64Context(): void {
+        this.base64Origin = null;
+        this.compressionOrigin = null;
+        this.inlineParentStack = [];
+        this.payloadEditedSinceOrigin = false;
+        if (this.viewMode === "original") this.viewMode = "raw";
+        this.syncViewerMenuActions();
+        this.syncViewTabs();
+    }
+
+    private serializeBase64Origin(): SerializedBase64Origin | undefined {
+        const origin = this.base64Origin;
+        if (!origin) return undefined;
+        if (origin.kind === "standalone") {
+            return {
+                kind: "standalone",
+                format: origin.format,
+                decodedName: origin.decodedName,
+                sourceName: origin.sourceName,
+                sourceText: origin.sourceText
+            };
+        }
+        const parent = origin.parent;
+        return {
+            kind: "inline",
+            format: origin.format,
+            start: origin.start,
+            end: origin.end,
+            decodedName: origin.decodedName,
+            sourceName: origin.sourceName,
+            parent: {
+                content: parent.content,
+                sourceUrl: parent.sourceUrl,
+                optionsSource: parent.optionsSource,
+                filename: parent.filename,
+                viewMode: parent.viewMode,
+                textEncoding: parent.textEncoding,
+                preferByteSave: parent.preferByteSave,
+                compressionOrigin: parent.compressionOrigin ? { ...parent.compressionOrigin } : undefined,
+                binaryPreviewActive: parent.binaryPreviewActive,
+                binaryPreviewKind: parent.binaryPreviewKind,
+                currentMimeType: parent.currentMimeType
+            }
+        };
+    }
+
+    private serializeCompressionOrigin(): CompressionOrigin | undefined {
+        const origin = this.compressionOrigin;
+        if (!origin) return undefined;
+        return {
+            format: origin.format,
+            decodedName: origin.decodedName,
+            sourceName: origin.sourceName,
+            entryName: origin.entryName
+        };
+    }
+
+    private syncViewerMenuActions(): void {
+        const origin = this.base64Origin;
+        const showEncoded = true;
+        const showSource = origin?.kind === "inline";
+        const showCompressed = Boolean(this.compressionOrigin);
+        const roots: ParentNode[] = [];
+        if (this.element) roots.push(this.element);
+        if (this.slotProjectingHost) roots.push(this.slotProjectingHost);
+        const shadow = this.slotProjectingHost?.shadowRoot;
+        if (shadow) roots.push(shadow);
+        for (const root of roots) {
+            root.querySelectorAll<HTMLButtonElement>('[data-viewer-menu] [data-action="save-encoded"]').forEach((btn) => {
+                btn.hidden = !showEncoded;
+            });
+            root.querySelectorAll<HTMLButtonElement>('[data-viewer-menu] [data-action="save-source"]').forEach((btn) => {
+                btn.hidden = !showSource;
+            });
+            root.querySelectorAll<HTMLButtonElement>('[data-viewer-menu] [data-action="save-compressed"]').forEach((btn) => {
+                btn.hidden = !showCompressed;
+            });
+        }
+    }
+
+    private encodeBase64Payload(origin: Base64Origin, payload: string | Uint8Array): string {
+        const format = origin.format;
+        const bytes = payload instanceof Uint8Array
+            ? payload
+            : encodeTextWithEncoding(payload, this.currentTextEncoding === "auto" ? "utf-8" : this.currentTextEncoding);
+        if (format.kind === "data") {
+            if (format.isBase64) {
+                return format.prefix + encodeBytesToBase64(bytes, { alphabet: format.alphabet });
+            }
+            const text = typeof payload === "string"
+                ? payload
+                : new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+            return format.prefix + encodeURIComponent(text);
+        }
+        return format.leading + encodeBytesToBase64(bytes, { alphabet: format.alphabet }) + format.trailing;
+    }
+
+    private async openDecodedBytesDocument(
+        bytes: Uint8Array,
+        opts: {
+            source?: string | null;
+            filename: string;
+            mime: string;
+            base64Origin?: Base64Origin;
+            compressionOrigin?: CompressionOrigin;
+        }
+    ): Promise<void> {
+        const name = opts.filename;
+        const mime = opts.mime;
+        const isSvg = looksLikeSvgDocument(name, mime, bytes);
+        /* Extension must not decide binary vs text — bytes/MIME are the source of truth. */
+        const isTextMode = isSvg || bytesLookTextual(bytes);
+        if (isTextMode) {
+            const enc = normalizeHexEncoding(await this.getTextEncodingMode());
+            const body = decodeBytesWithEncoding(bytes, enc);
+            if (!String(body || "").trim()) {
+                this.binaryPreviewActive = false;
+                this.binaryPreviewKind = "none";
+                this.currentMimeType = "";
+                this.pendingBinaryPreview = null;
+                this.currentTextEncoding = enc;
+                this.adoptTextBody(body, { encoding: enc, bytes });
+                this.rawEditorDirty = false;
+                this.hexEditorDirty = false;
+                this.viewMode = "raw";
+                const raw = this.rawEditorEl();
+                if (isRawEditorHost(raw)) {
+                    this.paintingRaw = true;
+                    try {
+                        raw.setEncoding(enc, false);
+                        raw.value = body;
+                    } finally {
+                        this.paintingRaw = false;
+                    }
+                }
+                this.applyViewSurfaces(this.rawEditorEl(), this.queryViewerSlotted("[data-render-target]"));
+            } else if (isSvg) {
+                const file = new File([bytes], name, { type: mime || "image/svg+xml" });
+                await this.showSharedBinaryPreview(file, {
+                    defaultMode: "raw",
+                    filename: name,
+                    mime: mime || "image/svg+xml",
+                    bytes,
+                    encoding: enc
+                });
+            } else {
+                this.ingestOpenedMarkdownBody(body, name, opts.source ?? null, "raw", enc, bytes);
+            }
+        } else {
+            const file = new File([bytes], name, { type: mime });
+            const imageDefaultMode = await this.getImageDefaultMode();
+            const defaultMode = defaultViewerModeForDocument({ name, mime, bytes, imageDefaultMode });
+            await this.showSharedBinaryPreview(file, { defaultMode, filename: name, mime, bytes });
+        }
+        this.options.filename = name;
+        this.rememberedSaveHandle = null;
+        this.rememberedNativeWriteUri = null;
+        if (opts.base64Origin?.kind === "inline") {
+            this.sourceUrl = null;
+            this.options.source = undefined;
+            this.syncOpenedPath("");
+        } else if (opts.source) {
+            this.sourceUrl = this.normalizeSourceUrl(opts.source);
+            this.options.source = opts.source;
+            this.syncOpenedPath(this.sourceUrl);
+        } else {
+            this.sourceUrl = null;
+            this.options.source = undefined;
+            this.syncOpenedPath("");
+        }
+        this.base64Origin = opts.base64Origin ?? null;
+        this.compressionOrigin = opts.compressionOrigin ?? null;
+        this.payloadEditedSinceOrigin = false;
+        this.syncViewerMenuActions();
+        this.syncViewerViewMode();
+        this.syncToolbarDocumentTitle();
+        this.syncPathBackButton();
+        this.saveState();
+    }
+
+    private async openDecodedBase64Document(
+        doc: ParsedBase64Document,
+        opts: { source?: string | null; filename?: string; origin: Base64Origin }
+    ): Promise<void> {
+        const origin = opts.origin;
+        if (origin.kind === "standalone" && typeof origin.sourceText !== "string") {
+            origin.sourceText = doc.sourceText;
+        }
+        await this.openDecodedBytesDocument(doc.bytes, {
+            source: opts.source,
+            filename: opts.filename || doc.decodedName,
+            mime: doc.mime,
+            base64Origin: origin
+        });
+    }
+
+    private consumeCompressionOpenError(): boolean {
+        if (!this.compressionOpenError) return false;
+        this.compressionOpenError = null;
+        return true;
+    }
+
+    private async tryOpenCompressedBytes(
+        bytes: Uint8Array,
+        name: string,
+        source?: string | null,
+        _mimeHint?: string
+    ): Promise<boolean> {
+        this.compressionOpenError = null;
+        const format = detectDocumentCompression(bytes, name);
+        if (!format) return false;
+        const result = await decompressDocumentBytes(bytes, name);
+        if (!result) return false;
+        if (result.status === "error") {
+            this.compressionOpenError = result.message;
+            this.showMessage(result.message);
+            return false;
+        }
+        const decodedName = result.decodedName || basenameOf(name) || "decoded";
+        const mime = looksLikeSvgDocument(decodedName, "", result.bytes)
+            ? "image/svg+xml"
+            : mimeFromDecodedBytes(result.bytes);
+        const origin: CompressionOrigin = {
+            format: result.format,
+            decodedName,
+            sourceName: name,
+            entryName: result.entryName
+        };
+        await this.openDecodedBytesDocument(result.bytes, {
+            source: source ?? null,
+            filename: decodedName,
+            mime,
+            compressionOrigin: origin
+        });
+        return true;
+    }
+
+    private payloadBytesFromValue(payload: string | Uint8Array): Uint8Array {
+        return payload instanceof Uint8Array
+            ? payload
+            : encodeTextWithEncoding(payload, this.currentTextEncoding === "auto" ? "utf-8" : this.currentTextEncoding);
+    }
+
+    private async compressCurrentPayload(origin: CompressionOrigin): Promise<Uint8Array> {
+        const payload = this.saveBody();
+        return await compressDocumentBytes(origin.format, this.payloadBytesFromValue(payload), {
+            entryName: origin.entryName
+        });
+    }
+
+    private compressedSaveName(origin: CompressionOrigin): string {
+        const sourceName = origin.sourceName ? basenameOf(origin.sourceName) : "";
+        if (sourceName) return sourceName;
+        const stem = origin.decodedName.replace(/\.[^.]+$/, "") || "document";
+        if (origin.format === "gzip" && /\.svg$/i.test(origin.decodedName)) return `${stem}.svgz`;
+        const ext = origin.format === "gzip"
+            ? "gz"
+            : origin.format === "brotli"
+              ? "br"
+              : origin.format === "bzip2"
+                ? "bz2"
+                : "zip";
+        return `${stem}.${ext}`;
+    }
+
+    private adoptDecodedPayload(bytes: Uint8Array, mime: string, name: string): void {
+        const enc = normalizeHexEncoding(this.currentTextEncoding || "auto");
+        const isSvg = looksLikeSvgDocument(name, mime, bytes);
+        const isText = isSvg || bytesLookTextual(bytes);
+        this.pendingBinaryPreview = null;
+        this.rawEditorDirty = false;
+        this.hexEditorDirty = false;
+        if (isText) {
+            const body = decodeBytesWithEncoding(bytes, enc);
+            this.currentMimeType = isSvg ? (mime || "image/svg+xml") : (mime || "");
+            this.binaryPreviewActive = isSvg;
+            this.binaryPreviewKind = isSvg ? "svg" : "none";
+            this.adoptTextBody(body, { encoding: enc, bytes });
+            if (!body.trim()) this.lastGoodBody = body;
+            this.contentRef.value = body;
+        } else {
+            this.binaryPreviewActive = true;
+            this.binaryPreviewKind = binaryPreviewKindForDocument({ name, mime, bytes });
+            this.currentMimeType = mime || "application/octet-stream";
+            this.adoptBytes(bytes);
+        }
+        this.options.filename = name;
+    }
+
+    private findInlineBase64Source(
+        text: string,
+        origin: Extract<Base64Origin, { kind: "inline" }>
+    ): { parsed: ParsedBase64Document; start: number; end: number } | null {
+        const tryRange = (start: number, end: number) => {
+            if (start < 0 || end > text.length || end <= start) return null;
+            const token = text.slice(start, end);
+            const parsed = parseEncodedDocument(
+                token,
+                "",
+                origin.format.kind === "raw" ? { forceBase64: true } : undefined
+            );
+            return parsed ? { parsed, start, end } : null;
+        };
+        const exact = tryRange(origin.start, origin.end);
+        if (exact) return exact;
+        const boundary = /[\s"'`<>()\[\]{}]/;
+        let s = Math.max(0, Math.min(origin.start, text.length));
+        if (s > 0 && (s >= text.length || boundary.test(text[s]))) s -= 1;
+        while (s > 0 && !boundary.test(text[s - 1])) s -= 1;
+        let e = s;
+        while (e < text.length && !boundary.test(text[e])) e += 1;
+        const seg = text.slice(s, e);
+        const dataIdx = seg.toLowerCase().indexOf("data:");
+        if (dataIdx >= 0) {
+            const ds = s + dataIdx;
+            let de = e;
+            const comma = text.indexOf(",", ds);
+            if (comma >= 0 && comma < de) {
+                const header = text.slice(ds, comma).toLowerCase();
+                if (header.includes(";base64")) {
+                    let pe = comma + 1;
+                    while (pe < de && /[A-Za-z0-9+/=_-]/.test(text[pe])) pe += 1;
+                    de = pe;
+                } else {
+                    while (de > comma + 1 && /[.,;:!?]/.test(text[de - 1])) de -= 1;
+                }
+                const hit = tryRange(ds, de);
+                if (hit) return hit;
+            }
+        } else {
+            const hit = tryRange(s, e);
+            if (hit) return hit;
+        }
+        // Edited token may have moved; look for a data: URL near the old offset.
+        const nearStart = Math.max(0, origin.start - 8);
+        const nearData = text.indexOf("data:", nearStart);
+        if (nearData >= 0 && nearData <= origin.start + 32) {
+            let de = nearData;
+            while (de < text.length && !boundary.test(text[de])) de += 1;
+            const comma = text.indexOf(",", nearData);
+            if (comma >= 0 && comma < de) {
+                const header = text.slice(nearData, comma).toLowerCase();
+                if (header.includes(";base64")) {
+                    let pe = comma + 1;
+                    while (pe < de && /[A-Za-z0-9+/=_-]/.test(text[pe])) pe += 1;
+                    de = pe;
+                }
+                const hit = tryRange(nearData, de);
+                if (hit) return hit;
+            }
+        }
+        return null;
+    }
+
+    private prepareOriginalView(): void {
+        const origin = this.base64Origin;
+        if (!origin) return;
+        let text = "";
+        if (origin.kind === "inline") {
+            if (this.payloadEditedSinceOrigin) {
+                const payload = this.preferByteSave ? this.lastGoodBytes : this.lastGoodBody;
+                const encoded = this.encodeBase64Payload(origin, payload);
+                this.updateInlineParentContent(origin, encoded);
+            }
+            text = origin.parent.content;
+        } else {
+            if (this.payloadEditedSinceOrigin || typeof origin.sourceText !== "string") {
+                const payload = this.preferByteSave ? this.lastGoodBytes : this.lastGoodBody;
+                origin.sourceText = this.encodeBase64Payload(origin, payload);
+            }
+            text = origin.sourceText || "";
+        }
+        this.payloadEditedSinceOrigin = false;
+        const raw = this.rawEditorEl();
+        if (isRawEditorHost(raw)) {
+            const enc = origin.kind === "inline" ? origin.parent.textEncoding : "auto";
+            this.paintingRaw = true;
+            try {
+                raw.setEncoding(enc, false);
+                raw.value = text;
+            } finally {
+                this.paintingRaw = false;
+            }
+        }
+        this.rawEditorDirty = false;
+    }
+
+    private flushOriginalSourceEditor(): boolean {
+        const origin = this.base64Origin;
+        if (!origin) return true;
+        const raw = this.rawEditorEl();
+        const text = isRawEditorHost(raw) ? raw.value : "";
+        let parsed: ParsedBase64Document | null = null;
+        if (origin.kind === "inline") {
+            origin.parent.content = text;
+            const found = this.findInlineBase64Source(text, origin);
+            if (!found) return false;
+            parsed = found.parsed;
+            origin.format = parsed.format;
+            origin.start = found.start;
+            origin.end = found.end;
+        } else {
+            origin.sourceText = text;
+            parsed = parseEncodedDocument(
+                text,
+                origin.sourceName,
+                origin.format.kind === "raw" ? { forceBase64: true } : undefined
+            );
+            if (!parsed) return false;
+            origin.format = parsed.format;
+            origin.sourceText = text;
+            origin.decodedName = parsed.decodedName;
+        }
+        this.adoptDecodedPayload(
+            parsed.bytes,
+            parsed.mime,
+            origin.kind === "inline" ? origin.decodedName : parsed.decodedName
+        );
+        this.payloadEditedSinceOrigin = false;
+        this.rawEditorDirty = false;
+        return true;
+    }
+
+    private async tryOpenEncodedBase64(
+        rawText: string,
+        opts?: { source?: string | null; filename?: string; nameHint?: string; forceBase64?: boolean }
+    ): Promise<boolean> {
+        const parsed = parseEncodedDocument(rawText, opts?.nameHint || opts?.filename, opts?.forceBase64 ? { forceBase64: true } : undefined);
+        if (!parsed) return false;
+        const origin: Base64Origin = {
+            kind: "standalone",
+            format: parsed.format,
+            decodedName: parsed.decodedName,
+            sourceName: opts?.filename || undefined,
+            sourceText: parsed.sourceText
+        };
+        await this.openDecodedBase64Document(parsed, {
+            source: opts?.source ?? null,
+            filename: parsed.decodedName,
+            origin
+        });
+        return true;
+    }
+
+    private async openInlineBase64Token(token: { start: number; end: number; text: string; kind: "data" | "bare" }): Promise<void> {
+        if (!token?.text) return;
+        const parsed = parseEncodedDocument(token.text, "", { forceBase64: token.kind === "bare" });
+        if (!parsed) {
+            this.showMessage("Invalid base64 data");
+            return;
+        }
+        const inOriginal = this.viewMode === "original";
+        let parent: InlineBase64Parent;
+        let parentContent: string;
+        if (inOriginal) {
+            /* WHY: original mode's raw host is the parent source, not the decoded payload `flushRawEditor` returns. */
+            const rawHost = this.rawEditorEl();
+            const rawText = isRawEditorHost(rawHost) ? rawHost.value : "";
+            const current = this.base64Origin;
+            if (current?.kind === "inline") {
+                current.parent.content = rawText;
+                const found = this.findInlineBase64Source(rawText, current);
+                if (found) {
+                    current.start = found.start;
+                    current.end = found.end;
+                }
+                parent = current.parent;
+                parentContent = rawText;
+            } else {
+                parent = {
+                    content: rawText,
+                    sourceUrl: this.sourceUrl,
+                    optionsSource: this.options.source,
+                    filename: current?.sourceName || this.options.filename,
+                    viewMode: "original",
+                    textEncoding: this.currentTextEncoding,
+                    preferByteSave: this.preferByteSave,
+                    rememberedSaveHandle: this.rememberedSaveHandle,
+                    rememberedNativeWriteUri: this.rememberedNativeWriteUri,
+                    compressionOrigin: this.compressionOrigin ? { ...this.compressionOrigin } : null,
+                    binaryPreviewActive: this.binaryPreviewActive,
+                    binaryPreviewKind: this.binaryPreviewKind,
+                    currentMimeType: this.currentMimeType,
+                    restoreBase64Origin: current ? { ...current } : undefined
+                };
+                parentContent = rawText;
+            }
+        } else {
+            parentContent = this.flushRawEditor();
+            parent = {
+                content: parentContent,
+                sourceUrl: this.sourceUrl,
+                optionsSource: this.options.source,
+                filename: this.options.filename,
+                viewMode: this.viewMode,
+                textEncoding: this.currentTextEncoding,
+                preferByteSave: this.preferByteSave,
+                rememberedSaveHandle: this.rememberedSaveHandle,
+                rememberedNativeWriteUri: this.rememberedNativeWriteUri,
+                compressionOrigin: this.compressionOrigin ? { ...this.compressionOrigin } : null,
+                binaryPreviewActive: this.binaryPreviewActive,
+                binaryPreviewKind: this.binaryPreviewKind,
+                currentMimeType: this.currentMimeType
+            };
+        }
+        let start = Math.max(0, Math.min(token.start, parentContent.length));
+        let end = Math.max(start, Math.min(token.end, parentContent.length));
+        if (parentContent.slice(start, end) !== token.text) {
+            const near = parentContent.indexOf(token.text, Math.max(0, start - 4));
+            const anywhere = near >= 0 ? near : parentContent.indexOf(token.text);
+            if (anywhere < 0) {
+                this.showMessage("Base64 fragment not found");
+                return;
+            }
+            start = anywhere;
+            end = anywhere + token.text.length;
+        }
+        if (inOriginal) {
+            parent.content = parentContent;
+            /* WHY: nested fragments from a parent source share the same source snapshot and Back frame. */
+            if (!this.inlineParentStack.includes(parent)) this.inlineParentStack.push(parent);
+        } else {
+            this.inlineParentStack.push(parent);
+        }
+        const origin: Base64Origin = {
+            kind: "inline",
+            format: parsed.format,
+            parent,
+            start,
+            end,
+            decodedName: parsed.decodedName,
+            sourceName: parent.filename || undefined
+        };
+        await this.openDecodedBase64Document(parsed, {
+            source: null,
+            filename: parsed.decodedName,
+            origin
+        });
+        this.showMessage("Opened inline base64");
+    }
+
+    private async openRawSourceLink(token: { start: number; end: number; text: string }): Promise<void> {
+        const rawTarget = String(token?.text || "").trim();
+        if (!rawTarget) return;
+        if (/^data:/i.test(rawTarget)) {
+            void this.openInlineBase64Token({
+                start: token.start,
+                end: token.end,
+                text: rawTarget,
+                kind: "data"
+            });
+            return;
+        }
+        if (rawTarget.startsWith("#")) return;
+        if (this.isUnsafeProtocol(rawTarget) || /^(?:javascript|vbscript|mailto|tel):/i.test(rawTarget)) return;
+        const origin = this.base64Origin;
+        let baseSource = this.sourceUrl || this.options.source || "";
+        if (this.viewMode === "original" && origin?.kind === "inline") {
+            baseSource = origin.parent.sourceUrl || origin.parent.optionsSource || "";
+        }
+        const resolved = this.resolveUrlAgainstSource(rawTarget, baseSource);
+        if (!resolved || resolved.startsWith("#")) return;
+        if (/^data:/i.test(resolved)) {
+            void this.openInlineBase64Token({
+                start: token.start,
+                end: token.end,
+                text: rawTarget,
+                kind: "bare"
+            });
+            return;
+        }
+        if (/^https?:/i.test(resolved) && this.isLikelyBinaryAssetUrl(resolved)) {
+            this.showMessage("Binary asset links open from rendered view");
+            return;
+        }
+        let filename = "";
+        try {
+            const u = new URL(resolved, globalThis.location.href);
+            filename = decodeURIComponent(u.pathname.split("/").filter(Boolean).pop() || "");
+        } catch {
+            filename = basenameOf(rawTarget);
+        }
+        const ok = await this.openMarkdownFromUrl(resolved, filename || undefined);
+        if (!ok) this.showMessage("Failed to open link");
+    }
+
+    private restoreInlineParent(): void {
+        const parent = this.inlineParentStack.pop();
+        if (!parent) return;
+        const restoreOrigin = parent.restoreBase64Origin ? { ...parent.restoreBase64Origin } : null;
+        this.base64Origin = null;
+        this.compressionOrigin = parent.compressionOrigin ? { ...parent.compressionOrigin } : null;
+        this.payloadEditedSinceOrigin = false;
+        this.binaryPreviewActive = parent.binaryPreviewActive ?? false;
+        this.binaryPreviewKind = parent.binaryPreviewKind ?? "none";
+        this.currentMimeType = parent.currentMimeType ?? "";
+        this.pendingBinaryPreview = null;
+        this.options.filename = parent.filename;
+        this.options.source = parent.optionsSource;
+        this.sourceUrl = parent.sourceUrl;
+        this.rememberedSaveHandle = parent.rememberedSaveHandle;
+        this.rememberedNativeWriteUri = parent.rememberedNativeWriteUri;
+        this.currentTextEncoding = parent.textEncoding;
+        this.rawEditorDirty = false;
+        this.hexEditorDirty = false;
+        this.userClearedDocument = !String(parent.content || "").trim();
+        this.lastGoodBody = parent.content;
+        this.lastGoodBytes = encodeTextWithEncoding(
+            parent.content,
+            parent.textEncoding === "auto" ? "utf-8" : parent.textEncoding
+        );
+        this.preferByteSave = parent.preferByteSave;
+        this.contentRef.value = parent.content;
+        let restoredOriginal = false;
+        if (restoreOrigin?.kind === "standalone") {
+            restoreOrigin.sourceText = parent.content;
+            const parsed = parseEncodedDocument(
+                parent.content,
+                restoreOrigin.sourceName,
+                restoreOrigin.format.kind === "raw" ? { forceBase64: true } : undefined
+            );
+            if (parsed) {
+                restoreOrigin.decodedName = parsed.decodedName;
+                this.adoptDecodedPayload(parsed.bytes, parsed.mime, restoreOrigin.decodedName);
+                this.base64Origin = restoreOrigin;
+                restoredOriginal = parent.viewMode === "original";
+            }
+        }
+        const raw = this.rawEditorEl();
+        if (isRawEditorHost(raw)) {
+            this.paintingRaw = true;
+            try {
+                raw.setEncoding(parent.textEncoding, false);
+                raw.value = parent.content;
+            } finally {
+                this.paintingRaw = false;
+            }
+        }
+        this.viewMode = restoredOriginal
+            ? "original"
+            : restoreOrigin && parent.viewMode === "original"
+              ? "raw"
+              : parent.viewMode;
+        const renderTarget = this.queryViewerSlotted("[data-render-target]");
+        if (this.binaryPreviewActive) this.renderBinaryPreviewSurface();
+        this.applyViewSurfaces(raw, renderTarget);
+        if (this.viewMode === "hex") this.paintHexFromBytes();
+        else if (this.viewMode === "interpret") this.repaintMarkdown();
+        else this.rawSourceEl()?.focus({ preventScroll: true });
+        this.syncViewerMenuActions();
+        this.syncViewerViewMode();
+        this.syncOpenedPath(this.sourceUrl || "");
+        this.syncPathBackButton();
+        this.syncToolbarDocumentTitle();
+        this.saveState();
+    }
+
+    private updateInlineParentContent(origin: Extract<Base64Origin, { kind: "inline" }>, encoded: string): void {
+        const parent = origin.parent;
+        const start = Math.max(0, Math.min(origin.start, parent.content.length));
+        const end = Math.max(start, Math.min(origin.end, parent.content.length));
+        parent.content = parent.content.slice(0, start) + encoded + parent.content.slice(end);
+        origin.start = start;
+        origin.end = start + encoded.length;
+    }
+
+    private async writeVirtualPathRaw(
+        target: string,
+        content: string | Uint8Array,
+        filename: string
+    ): Promise<{ ok: boolean; handle?: FileSystemFileHandle | null }> {
+        if (this.isRemoteSaveTarget(target) || this.isRootSaveTarget(target)) return { ok: false };
+        const mimeType = content instanceof Uint8Array ? "application/octet-stream" : "text/markdown";
+        try {
+            const native = toNativeStorageVirtualPath(target);
+            if (native) {
+                if (this.isRootSaveTarget(native)) return { ok: false };
+                const ok = await writeNativeStorageFile(native, content, { mimeType });
+                return { ok };
+            }
+            if (this.boundDirectory && this.boundMountRoot && target.startsWith(this.boundMountRoot)) {
+                const rel = target.slice(this.boundMountRoot.length);
+                if (!rel || rel === "/") return { ok: false };
+                const handle = await this.writeRelUnderDirectory(this.boundDirectory, rel, content).catch(() => null);
+                if (handle) return { ok: true, handle };
+            }
+            const file = new File([content], filename, { type: mimeType });
+            const ok = await writeFile(null, target, file);
+            return { ok };
+        } catch {
+            return { ok: false };
+        }
+    }
+
+    private async inlineParentWriteContent(
+        parent: InlineBase64Parent
+    ): Promise<{ content: string | Uint8Array; filename: string; mimeType: string } | null> {
+        const compression = parent.compressionOrigin;
+        if (compression) {
+            try {
+                const enc = parent.textEncoding === "auto" ? "utf-8" : parent.textEncoding;
+                const compressed = await compressDocumentBytes(
+                    compression.format,
+                    encodeTextWithEncoding(parent.content, enc),
+                    { entryName: compression.entryName }
+                );
+                const filename = compression.sourceName
+                    ? basenameOf(compression.sourceName)
+                    : this.compressedSaveName(compression);
+                return { content: compressed, filename, mimeType: "application/octet-stream" };
+            } catch (error) {
+                console.warn("[ViewerView] Inline parent compression failed:", error);
+                this.showMessage(`Failed to compress (${compression.format})`);
+                return null;
+            }
+        }
+        return {
+            content: parent.content,
+            filename: parent.filename || basenameOf(parent.sourceUrl || "") || "document.txt",
+            mimeType: "text/plain"
+        };
+    }
+
+    private async writeInlineParentContent(
+        parent: InlineBase64Parent,
+        content: string | Uint8Array
+    ): Promise<boolean> {
+        const filename = parent.compressionOrigin
+            ? (parent.compressionOrigin.sourceName
+                  ? basenameOf(parent.compressionOrigin.sourceName)
+                  : this.compressedSaveName(parent.compressionOrigin))
+            : parent.filename || basenameOf(parent.sourceUrl || "") || "document.txt";
+        const pathRaw = parent.sourceUrl || parent.optionsSource || "";
+        const remoteOrRoot = this.isRemoteSaveTarget(pathRaw) || this.isRootSaveTarget(pathRaw);
+        try {
+            const target = remoteOrRoot ? "" : this.resolveWritablePath(pathRaw, filename);
+            if (target) {
+                const res = await this.writeVirtualPathRaw(target, content, filename);
+                if (res.ok) {
+                    if (res.handle) parent.rememberedSaveHandle = res.handle;
+                    const nextSource = toNativeStorageVirtualPath(target) || target;
+                    parent.sourceUrl = this.normalizeSourceUrl(nextSource);
+                    parent.optionsSource = nextSource;
+                    return true;
+                }
+            }
+            if (parent.rememberedSaveHandle && await writeMarkdownToHandle(parent.rememberedSaveHandle, content)) {
+                return true;
+            }
+            if (parent.rememberedNativeWriteUri && await writeNativeStorageUri(parent.rememberedNativeWriteUri, content)) {
+                return true;
+            }
+        } catch {
+            /* fall through — caller offers save picker */
+        }
+        return false;
+    }
+
+    private encodedSourceSaveName(origin: Base64Origin): string {
+        const sourceName = origin.sourceName ? basenameOf(origin.sourceName) : "";
+        if (sourceName) return sourceName;
+        const stem = origin.decodedName.replace(/\.[^.]+$/, "") || "document";
+        if (origin.format.kind === "data") {
+            return origin.format.isBase64 ? `${stem}.data-url.txt` : `${stem}.data-url.txt`;
+        }
+        return `${stem}.b64`;
+    }
+
+    private async saveCopyViaPicker(
+        content: string | Uint8Array,
+        filename: string,
+        mimeType = "text/plain"
+    ): Promise<void> {
+        installNativeShowSaveFilePicker();
+        const mime = content instanceof Uint8Array
+            ? (mimeType && mimeType !== "text/plain" ? mimeType : "application/octet-stream")
+            : mimeType;
+        const notify = typeof content === "string" ? content : this.lastGoodBody;
+        if (isNativeStorageAvailable()) {
+            try {
+                const created = await createNativeStorageDocument(filename, content, mime);
+                if (created.cancelled) return;
+                if (created.ok) {
+                    this.showMessage(`Saved ${filename}`);
+                    this.options.onDownload?.(notify, filename);
+                    return;
+                }
+            } catch {
+                /* polyfill / share fallback */
+            }
+        }
+        try {
+            const outcome = await saveMarkdownDocument(content, filename, null);
+            if (outcome.result === "cancelled") return;
+            if (outcome.result === "failed") {
+                this.showMessage("Failed to save file");
+                return;
+            }
+            this.showMessage(outcome.result === "shared" ? `Shared ${filename}` : `Saved ${filename}`);
+            this.options.onDownload?.(notify, filename);
+        } catch {
+            this.showMessage("Failed to save file");
+        }
+    }
+
+    private async handleSaveBase64(): Promise<void> {
+        const origin = this.base64Origin;
+        if (this.viewMode === "original" && origin) {
+            if (!this.flushOriginalSourceEditor()) {
+                this.showMessage("Invalid base64 source");
+                return;
+            }
+            if (origin.kind === "inline") {
+                const payload = await this.inlineParentWriteContent(origin.parent);
+                if (!payload) return;
+                await this.saveCopyViaPicker(payload.content, payload.filename, payload.mimeType);
+            } else {
+                await this.saveCopyViaPicker(origin.sourceText || "", this.encodedSourceSaveName(origin), "text/plain");
+            }
+            this.saveState();
+            return;
+        }
+        const payload = this.saveBody();
+        let encoded: string;
+        let filename: string;
+        if (origin) {
+            encoded = this.encodeBase64Payload(origin, payload);
+            if (origin.kind === "standalone") origin.sourceText = encoded;
+            this.payloadEditedSinceOrigin = false;
+            filename = this.encodedSourceSaveName(origin);
+        } else {
+            const bytes = this.payloadBytesFromValue(payload);
+            encoded = encodeBytesToBase64(bytes, { alphabet: "base64" });
+            const base = (this.options.filename || "document").replace(/\.[^.]+$/, "") || "document";
+            filename = `${base}.b64`;
+        }
+        await this.saveCopyViaPicker(encoded, filename, "text/plain");
+    }
+
+    private async handleSaveInlineSource(): Promise<void> {
+        const origin = this.base64Origin;
+        if (!origin || origin.kind !== "inline") return;
+        if (this.viewMode === "original") {
+            if (!this.flushOriginalSourceEditor()) {
+                this.showMessage("Invalid base64 source");
+                return;
+            }
+        } else {
+            const payload = this.saveBody();
+            const encoded = this.encodeBase64Payload(origin, payload);
+            this.updateInlineParentContent(origin, encoded);
+            this.payloadEditedSinceOrigin = false;
+        }
+        const parent = origin.parent;
+        const payload = await this.inlineParentWriteContent(parent);
+        if (!payload) return;
+        await this.saveCopyViaPicker(payload.content, payload.filename, payload.mimeType);
+        this.saveState();
+    }
+
+    private async handleSaveCompressed(): Promise<void> {
+        const origin = this.compressionOrigin;
+        if (!origin) return;
+        try {
+            const compressed = await this.compressCurrentPayload(origin);
+            await this.saveCopyViaPicker(compressed, this.compressedSaveName(origin), "application/octet-stream");
+        } catch (error) {
+            console.warn("[ViewerView] Compressed save copy failed:", error);
+            this.showMessage(`Failed to compress (${origin.format})`);
+        }
     }
 
     /**
@@ -1793,7 +2971,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         return this.applyBoundProvideBlobs(root);
     }
 
-    private resolveUrlAgainstSource(rawValue: string): string | null {
+    private resolveUrlAgainstSource(rawValue: string, baseSource?: string | null): string | null {
         const value = (rawValue || "").trim();
         if (!value) return null;
         if (value.startsWith("#")) return value;
@@ -1818,16 +2996,17 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         const dataFromBare = this.coerceBareBase64ToDataUrl(value);
         if (dataFromBare !== undefined) return dataFromBare;
 
-        if (!this.sourceUrl) {
+        const sourceBase = baseSource !== undefined ? baseSource : this.sourceUrl;
+        if (!sourceBase) {
             return value;
         }
 
-        if (isVirtualFsPath(this.sourceUrl)) {
-            return normalizePath(getDir(this.sourceUrl), value);
+        if (isVirtualFsPath(sourceBase)) {
+            return normalizePath(getDir(sourceBase), value);
         }
 
         try {
-            const base = new URL(this.sourceUrl, globalThis.location.href);
+            const base = new URL(sourceBase, globalThis.location.href);
             // WHY: resolving `./assets/…` against the PWA origin writes
             // `https://md.u2re.space/assets/…` (404) and blocks later bind.
             if (base.origin === globalThis.location.origin) return value;
@@ -1857,7 +3036,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         if (!raw) return false;
         const noHash = raw.split("#")[0];
         const noQuery = noHash.split("?")[0];
-        return /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|pdf|zip|rar|7z|gz|mp4|webm|mp3|wav|ogg|avi|mov)$/i.test(noQuery);
+        return /\.(?:png|jpe?g|gif|webp|bmp|svg|svgz|ico|pdf|zip|rar|7z|gz|mp4|webm|mp3|wav|ogg|avi|mov)$/i.test(noQuery);
     }
 
     private async fetchMarkdownFromUrl(source: string): Promise<string | null> {
@@ -1899,10 +3078,33 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
 
         let opened = false;
         try {
+        this.clearBase64Context();
+        this.rememberedSaveHandle = null;
+        this.rememberedNativeWriteUri = null;
         const rawSource = String(source || "").trim();
         const normalizedSource = this.normalizeSourceUrl(source);
         if (!normalizedSource) {
             return false;
+        }
+        if (/^data:/i.test(rawSource)) {
+            const parsedData = parseEncodedDocument(rawSource, filename);
+            if (parsedData) {
+                const origin: Base64Origin = {
+                    kind: "standalone",
+                    format: parsedData.format,
+                    decodedName: parsedData.decodedName,
+                    sourceName: filename || undefined,
+                    sourceText: parsedData.sourceText
+                };
+                await this.openDecodedBase64Document(parsedData, {
+                    source: null,
+                    filename: parsedData.decodedName,
+                    origin
+                });
+                this.showMessage(filename ? `Opened ${filename}` : "Opened base64 data");
+                opened = true;
+                return true;
+            }
         }
         if (isNativeStorageAvailable()) {
             const mapped = toNativeStorageVirtualPath(rawSource) || toNativeStorageVirtualPath(normalizedSource);
@@ -1912,7 +3114,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             });
             if (!stillThisOpen()) return false;
             if (doc) {
-                this.applyCapacitorLoadedDocument(doc, filename);
+                await this.applyCapacitorLoadedDocument(doc, filename);
                 this.showMessage(filename || doc.name ? `Opened ${filename || doc.name}` : "Opened document");
                 opened = true;
                 return true;
@@ -2007,10 +3209,40 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             }
             return false;
         }
+        let urlName = filename || "";
+        if (!urlName) {
+            try {
+                const u = new URL(normalizedSource, globalThis.location.href);
+                urlName = decodeURIComponent(u.pathname.split("/").filter(Boolean).pop() || "");
+            } catch {
+                urlName = "";
+            }
+        }
+        if (/^(?:https?:|blob:)/i.test(normalizedSource) && detectDocumentCompression(new Uint8Array(0), urlName)) {
+            try {
+                const res = await fetch(normalizedSource, { credentials: "omit", cache: "no-store" });
+                if (res.ok) {
+                    const bytes = new Uint8Array(await res.arrayBuffer());
+                    if (await this.tryOpenCompressedBytes(bytes, urlName, normalizedSource, res.headers.get("content-type") || "")) {
+                        this.showMessage(filename ? `Opened ${filename}` : "Opened compressed document");
+                        opened = true;
+                        return true;
+                    }
+                    if (this.consumeCompressionOpenError()) return false;
+                }
+            } catch {
+                /* fall back to text fetch */
+            }
+        }
         const markdown = await this.fetchMarkdownFromUrl(normalizedSource);
         if (!stillThisOpen()) return false;
         if (markdown === null) {
             return false;
+        }
+        if (await this.tryOpenEncodedBase64(markdown, { source: normalizedSource, filename, nameHint: filename })) {
+            this.showMessage(filename ? `Opened ${filename}` : "Opened base64 document");
+            opened = true;
+            return true;
         }
         this.ingestOpenedMarkdownBody(markdown, filename, normalizedSource);
         this.syncOpenedPath(normalizedSource);
@@ -2034,6 +3266,19 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                     relOrName
                 )
                 : this.sourceUrl;
+            const parsed = parseEncodedDocument(text, name);
+            if (parsed) {
+                const origin: Base64Origin = {
+                    kind: "standalone",
+                    format: parsed.format,
+                    decodedName: parsed.decodedName,
+                    sourceName: name,
+                    sourceText: parsed.sourceText
+                };
+                await this.openDecodedBase64Document(parsed, { source: virtual, filename: parsed.decodedName, origin });
+                this.showMessage(`Opened ${name}`);
+                return true;
+            }
             this.ingestOpenedMarkdownBody(text, name, virtual);
             this.showMessage(`Opened ${name}`);
             return true;
@@ -2128,7 +3373,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                     break;
                 case "set-view-mode": {
                     const mode = String(button.dataset.viewMode || "");
-                    if (mode === "raw" || mode === "hex" || mode === "interpret") {
+                    if (mode === "raw" || mode === "hex" || mode === "interpret" || mode === "original") {
                         this.setViewMode(mode);
                     }
                     break;
@@ -2143,6 +3388,15 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                     break;
                 case "save":
                     void this.handleSave();
+                    break;
+                case "save-encoded":
+                    void this.handleSaveBase64();
+                    break;
+                case "save-source":
+                    void this.handleSaveInlineSource();
+                    break;
+                case "save-compressed":
+                    void this.handleSaveCompressed();
                     break;
                 case "new":
                     this.handleNewDocument();
@@ -2179,6 +3433,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         rawSource?.addEventListener("input", () => {
             if (this.paintingRaw) return;
             this.rawEditorDirty = true;
+            if (this.viewMode !== "original") this.payloadEditedSinceOrigin = true;
         });
         const rawHost = this.rawEditorEl();
         if (isRawEditorHost(rawHost)) {
@@ -2188,11 +3443,32 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 marker.__cwspRawEncodingBound = true;
                 rawHost.addEventListener("cwsp-raw-encoding-change", this.#onRawEncodingChange as EventListener);
             }
+            const noticeMarker = rawHost as HTMLElement & { __cwspRawEventsBound?: boolean };
+            if (!noticeMarker.__cwspRawEventsBound) {
+                noticeMarker.__cwspRawEventsBound = true;
+                rawHost.addEventListener("cwsp-raw-notice", (e: Event) => {
+                    const message = (e as CustomEvent<{ message?: string }>).detail?.message;
+                    if (message) this.showMessage(message);
+                });
+                rawHost.addEventListener("cwsp-open-inline-base64", (e: Event) => {
+                    const detail = (e as CustomEvent<{ start: number; end: number; text: string; kind: "data" | "bare" }>).detail;
+                    if (!detail?.text) return;
+                    e.preventDefault();
+                    void this.openInlineBase64Token(detail);
+                });
+                rawHost.addEventListener("cwsp-open-raw-link", (e: Event) => {
+                    const detail = (e as CustomEvent<{ start: number; end: number; text: string }>).detail;
+                    if (!detail?.text) return;
+                    e.preventDefault();
+                    void this.openRawSourceLink(detail);
+                });
+            }
         }
 
         const hexHost = this.hexEditorEl();
         hexHost?.addEventListener("input", () => {
             this.hexEditorDirty = true;
+            this.payloadEditedSinceOrigin = true;
         });
         if (hexHost && !(hexHost as HTMLElement & { __cwspHexClipboardBound?: boolean }).__cwspHexClipboardBound) {
             (hexHost as HTMLElement & { __cwspHexClipboardBound?: boolean }).__cwspHexClipboardBound = true;
@@ -2326,6 +3602,23 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
 
         renderTarget?.addEventListener("click", (e) => {
             const target = e.target as HTMLElement | null;
+            if (target && (e.ctrlKey || e.metaKey)) {
+                const dataNode = target.closest?.("img[src^='data:'], a[href^='data:']") as HTMLElement | null;
+                if (dataNode) {
+                    const attr = dataNode.tagName === "IMG" ? "src" : "href";
+                    const url = (dataNode.getAttribute(attr) || "").trim();
+                    if (/^data:/i.test(url)) {
+                        const parentContent = this.flushRawEditor() || this.paintBody();
+                        const at = parentContent.indexOf(url);
+                        if (at >= 0) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void this.openInlineBase64Token({ start: at, end: at + url.length, text: url, kind: "data" });
+                            return;
+                        }
+                    }
+                }
+            }
             const link = target?.closest?.("a[href]") as HTMLAnchorElement | null;
             if (!link) return;
 
@@ -2364,6 +3657,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 }
             });
         });
+        this.syncViewerMenuActions();
     }
 
     private viewerChromeEl(): HTMLElement | null {
@@ -2428,7 +3722,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
 
     private syncPathBackButton(): void {
         const btn = this.queryViewerSlotted('[data-action="go-back"]') as HTMLButtonElement | null;
-        if (btn) btn.disabled = this.pathHistoryIndex <= 0;
+        if (btn) btn.disabled = !(this.inlineParentStack.length > 0 || this.pathHistoryIndex > 0);
     }
 
     /** Keep `/sdcard/…` in the path bar and the `content://` write-uri after Open / VIEW. */
@@ -2489,6 +3783,10 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     }
 
     private async goPathHistoryBack(): Promise<void> {
+        if (this.base64Origin?.kind === "inline" && this.inlineParentStack.length > 0) {
+            this.restoreInlineParent();
+            return;
+        }
         if (this.pathHistoryIndex <= 0) return;
         this.suppressPathHistory = true;
         this.pathHistoryIndex -= 1;
@@ -2543,7 +3841,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                         path: opened.virtualPath
                     });
                     if (doc) {
-                        this.applyCapacitorLoadedDocument(doc);
+                        await this.applyCapacitorLoadedDocument(doc);
                         this.showMessage(`Opened ${doc.name}`);
                         return;
                     }
@@ -2837,7 +4135,11 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             this.showMessage("Nothing selected");
             return;
         }
-        const raw = selected || this.flushRawEditor() || "";
+        let raw = selected || this.flushRawEditor() || "";
+        if (!selected && this.viewMode === "original") {
+            const host = this.rawEditorEl();
+            if (isRawEditorHost(host)) raw = host.value || raw;
+        }
         if (!raw.trim()) {
             this.showMessage("No content to copy");
             return;
@@ -2917,7 +4219,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
 
     private applyViewSurfaces(rawElement?: HTMLElement | null, renderTarget?: HTMLElement | null): void {
         const render = renderTarget || this.queryViewerSlotted("[data-render-target]");
-        const raw = this.viewMode === "raw";
+        const raw = this.viewMode === "raw" || this.viewMode === "original";
         const hex = this.viewMode === "hex";
         if (render) render.hidden = raw || hex;
         this.setRawEditorVisible(raw, rawElement);
@@ -2925,12 +4227,32 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.syncViewerViewMode();
     }
 
-    private setViewMode(next: "raw" | "hex" | "interpret"): void {
+    private setViewMode(next: "raw" | "hex" | "interpret" | "original"): void {
+        if (next === "original" && !this.base64Origin) return;
+        if (next === this.viewMode) {
+            if (next === "original") this.rawSourceEl()?.focus({ preventScroll: true });
+            return;
+        }
         if (next === "interpret" && this.isHexOnlyDocument() && !this.binaryPreviewActive) {
             this.showMessage("Use HEX");
             return;
         }
-        if (next !== this.viewMode) this.commitActiveEditor();
+        if (this.viewMode === "original" && next !== "original") {
+            if (!this.flushOriginalSourceEditor()) {
+                this.showMessage("Invalid base64 source");
+                return;
+            }
+        } else if (next !== this.viewMode) {
+            this.commitActiveEditor();
+        }
+        if (next === "original") {
+            this.prepareOriginalView();
+            this.viewMode = "original";
+            this.applyViewSurfaces(this.rawEditorEl(), this.queryViewerSlotted("[data-render-target]"));
+            const raw = this.rawSourceEl();
+            raw?.focus({ preventScroll: true });
+            return;
+        }
         this.viewMode = next;
         const renderTarget = this.queryViewerSlotted("[data-render-target]");
         this.applyViewSurfaces(this.rawEditorEl(), renderTarget);
@@ -2952,6 +4274,10 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     }
 
     private commitActiveEditor(): void {
+        if (this.viewMode === "original") {
+            this.flushOriginalSourceEditor();
+            return;
+        }
         if (this.viewMode === "raw") {
             const wasDirty = this.rawEditorDirty;
             const text = this.flushRawEditor();
@@ -3053,6 +4379,10 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     }
 
     private flushRawEditor(): string {
+        if (this.viewMode === "original" && this.base64Origin) {
+            this.flushOriginalSourceEditor();
+            return String(this.contentRef.value || this.lastGoodBody || "");
+        }
         const cur = this.contentRef.value || "";
         const host = this.rawEditorEl();
         if (isRawEditorHost(host)) {
@@ -3163,44 +4493,14 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     }
 
     private async tryWriteVirtualPath(target: string, content: string | Uint8Array, filename: string): Promise<boolean> {
-        if (this.isRemoteSaveTarget(target) || this.isRootSaveTarget(target)) return false;
-        const mimeType = content instanceof Uint8Array ? "application/octet-stream" : "text/markdown";
-        try {
-            const native = toNativeStorageVirtualPath(target);
-            if (native) {
-                if (this.isRootSaveTarget(native)) return false;
-                const ok = await writeNativeStorageFile(native, content, { mimeType });
-                if (ok) {
-                    this.sourceUrl = this.normalizeSourceUrl(native);
-                    this.options.source = native;
-                    this.syncOpenedPath(native);
-                }
-                return ok;
-            }
-            if (this.boundDirectory && this.boundMountRoot && target.startsWith(this.boundMountRoot)) {
-                const rel = target.slice(this.boundMountRoot.length);
-                if (!rel || rel === "/") return false;
-                const handle = await this.writeRelUnderDirectory(this.boundDirectory, rel, content).catch(() => null);
-                if (handle) {
-                    this.rememberedSaveHandle = handle;
-                    this.sourceUrl = this.normalizeSourceUrl(target);
-                    this.options.source = target;
-                    this.syncOpenedPath(target);
-                    return true;
-                }
-            }
-            const file = new File([content], filename, { type: mimeType });
-            const ok = await writeFile(null, target, file);
-            if (ok) {
-                this.sourceUrl = this.normalizeSourceUrl(target);
-                this.options.source = target;
-                this.syncOpenedPath(target);
-                return true;
-            }
-        } catch {
-            /* HTTPS / ROOT / permission — caller opens a local picker */
-        }
-        return false;
+        const res = await this.writeVirtualPathRaw(target, content, filename);
+        if (!res.ok) return false;
+        if (res.handle) this.rememberedSaveHandle = res.handle;
+        const nextSource = toNativeStorageVirtualPath(target) || target;
+        this.sourceUrl = this.normalizeSourceUrl(nextSource);
+        this.options.source = nextSource;
+        this.syncOpenedPath(nextSource);
+        return true;
     }
 
     /**
@@ -3219,6 +4519,158 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     }
 
     private async handleSave(): Promise<void> {
+        if (this.viewMode === "original" && this.base64Origin) {
+            if (!this.flushOriginalSourceEditor()) {
+                this.showMessage("Invalid base64 source");
+                return;
+            }
+            const origin = this.base64Origin;
+            if (origin.kind === "inline") {
+                const parent = origin.parent;
+                const payload = await this.inlineParentWriteContent(parent);
+                if (!payload) return;
+                if (await this.writeInlineParentContent(parent, payload.content)) {
+                    const label = parent.compressionOrigin?.sourceName || parent.filename || parent.sourceUrl || "source";
+                    this.showMessage(`Saved inline base64 to ${label}`);
+                    this.options.onDownload?.(parent.content, payload.filename);
+                    this.saveState();
+                    return;
+                }
+                await this.saveCopyViaPicker(payload.content, payload.filename, payload.mimeType);
+                this.saveState();
+                return;
+            }
+            const sourceText = origin.sourceText || "";
+            const filename = this.encodedSourceSaveName(origin);
+            const pathRaw = this.pathInputValue() || this.sourceUrl || "";
+            const remoteOrRoot = this.isRemoteSaveTarget(pathRaw) || this.isRootSaveTarget(pathRaw);
+            try {
+                const target = remoteOrRoot ? "" : this.resolveWritablePath(pathRaw, filename);
+                if (target && await this.tryWriteVirtualPath(target, sourceText, filename)) {
+                    this.showMessage(`Saved ${filename}`);
+                    this.options.onDownload?.(sourceText, filename);
+                    this.saveState();
+                    return;
+                }
+                if (this.rememberedSaveHandle && await writeMarkdownToHandle(this.rememberedSaveHandle, sourceText)) {
+                    this.showMessage(`Saved ${filename}`);
+                    this.options.onDownload?.(sourceText, filename);
+                    this.saveState();
+                    return;
+                }
+                if (this.rememberedNativeWriteUri && await writeNativeStorageUri(this.rememberedNativeWriteUri, sourceText)) {
+                    this.showMessage(`Saved ${filename}`);
+                    this.options.onDownload?.(sourceText, filename);
+                    this.saveState();
+                    return;
+                }
+            } catch {
+                /* fall through — local picker */
+            }
+            await this.saveCopyViaPicker(sourceText, filename, "text/plain");
+            this.saveState();
+            return;
+        }
+        if (this.compressionOrigin) {
+            const origin = this.compressionOrigin;
+            const payload = this.saveBody();
+            let compressed: Uint8Array;
+            try {
+                compressed = await compressDocumentBytes(origin.format, this.payloadBytesFromValue(payload), {
+                    entryName: origin.entryName
+                });
+            } catch (error) {
+                console.warn("[ViewerView] Compression failed:", error);
+                this.showMessage(`Failed to compress (${origin.format})`);
+                return;
+            }
+            const filename = this.compressedSaveName(origin);
+            const pathRaw = this.pathInputValue() || this.sourceUrl || "";
+            const remoteOrRoot = this.isRemoteSaveTarget(pathRaw) || this.isRootSaveTarget(pathRaw);
+            try {
+                const target = remoteOrRoot ? "" : this.resolveWritablePath(pathRaw, filename);
+                if (target && await this.tryWriteVirtualPath(target, compressed, filename)) {
+                    this.showMessage(`Saved ${filename}`);
+                    this.options.onDownload?.(compressed, filename);
+                    this.payloadEditedSinceOrigin = false;
+                    this.saveState();
+                    return;
+                }
+                if (this.rememberedSaveHandle && await writeMarkdownToHandle(this.rememberedSaveHandle, compressed)) {
+                    this.showMessage(`Saved ${filename}`);
+                    this.options.onDownload?.(compressed, filename);
+                    this.payloadEditedSinceOrigin = false;
+                    this.saveState();
+                    return;
+                }
+                if (this.rememberedNativeWriteUri && await writeNativeStorageUri(this.rememberedNativeWriteUri, compressed)) {
+                    this.showMessage(`Saved ${filename}`);
+                    this.options.onDownload?.(compressed, filename);
+                    this.payloadEditedSinceOrigin = false;
+                    this.saveState();
+                    return;
+                }
+            } catch {
+                /* fall through — local picker */
+            }
+            await this.saveViaLocalPicker(payload, origin.decodedName || filename);
+            this.saveState();
+            return;
+        }
+        if (this.base64Origin) {
+            const payload = this.saveBody();
+            const origin = this.base64Origin;
+            const encoded = this.encodeBase64Payload(origin, payload);
+            if (origin.kind === "standalone") origin.sourceText = encoded;
+            this.payloadEditedSinceOrigin = false;
+            const decodedName = origin.decodedName || "decoded.bin";
+            if (origin.kind === "inline") {
+                this.updateInlineParentContent(origin, encoded);
+                const parent = origin.parent;
+                const write = await this.inlineParentWriteContent(parent);
+                if (!write) return;
+                if (await this.writeInlineParentContent(parent, write.content)) {
+                    const label = parent.compressionOrigin?.sourceName || parent.filename || parent.sourceUrl || "source";
+                    this.showMessage(`Saved inline base64 to ${label}`);
+                    this.options.onDownload?.(encoded, decodedName);
+                    this.saveState();
+                    return;
+                }
+                await this.saveCopyViaPicker(write.content, write.filename, write.mimeType);
+                this.saveState();
+                return;
+            }
+            const filename = this.suggestedSaveName();
+            const notify = encoded;
+            const pathRaw = this.pathInputValue() || this.sourceUrl || "";
+            const remoteOrRoot = this.isRemoteSaveTarget(pathRaw) || this.isRootSaveTarget(pathRaw);
+            try {
+                const target = remoteOrRoot ? "" : this.resolveWritablePath(pathRaw, filename);
+                if (target && await this.tryWriteVirtualPath(target, encoded, filename)) {
+                    this.showMessage(`Saved ${filename}`);
+                    this.options.onDownload?.(notify, filename);
+                    this.saveState();
+                    return;
+                }
+                if (this.rememberedSaveHandle && await writeMarkdownToHandle(this.rememberedSaveHandle, encoded)) {
+                    this.showMessage(`Saved ${filename}`);
+                    this.options.onDownload?.(notify, filename);
+                    this.saveState();
+                    return;
+                }
+                if (this.rememberedNativeWriteUri && await writeNativeStorageUri(this.rememberedNativeWriteUri, encoded)) {
+                    this.showMessage(`Saved ${filename}`);
+                    this.options.onDownload?.(notify, filename);
+                    this.saveState();
+                    return;
+                }
+            } catch {
+                /* fall through — local picker */
+            }
+            await this.saveViaLocalPicker(payload, decodedName);
+            this.saveState();
+            return;
+        }
         const content = this.saveBody();
         const filename = this.suggestedSaveName();
         const notify = typeof content === "string" ? content : this.lastGoodBody;
@@ -3843,6 +5295,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
 
     private async ingestPastedPayload(files: File[], textPlain: string | undefined): Promise<void> {
         if (files.length > 0) {
+            this.clearBase64Context();
             const textFile = files.find((file) => this.isTextLikeFile(file));
             const binaryFile = files.find((file) => this.looksLikeBinaryPreviewFile(file));
             const pick = textFile || binaryFile || files[0];
@@ -3863,27 +5316,16 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         }
 
         try {
+            this.clearBase64Context();
             const raw = text.trim();
             if (
                 raw.length <= VIEWER_INGEST_BASE64_PROBE_MAX &&
                 (parseDataUrl(raw) || isBase64Like(raw))
             ) {
-                const asset = await normalizeDataAsset(raw, {
-                    namePrefix: "pasted-doc",
-                    uriComponent: true
-                });
-                if (this.looksLikeBinaryPreviewFile(asset.file)) {
-                    await this.ingestOpenedFile(asset.file, { filename: asset.file.name });
+                if (await this.tryOpenEncodedBase64(raw, { source: null, nameHint: "pasted-doc" })) {
+                    this.showMessage("Opened pasted encoded document");
                     return;
                 }
-                if (!this.isTextLikeFile(asset.file)) {
-                    this.showMessage("Pasted data is not a text/markdown document");
-                    return;
-                }
-                const content = await asset.file.text();
-                this.setContent(content, asset.file.name, null);
-                this.showMessage("Opened pasted encoded document");
-                return;
             }
 
             this.setContent(raw, undefined, null);
@@ -3904,9 +5346,32 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         filename?: string,
         source?: string | null
     ): Promise<boolean> {
+        this.clearBase64Context();
+        this.rememberedSaveHandle = null;
+        this.rememberedNativeWriteUri = null;
         const name = String(filename || file.name || "file").trim();
         const mime = String(file.type || "").toLowerCase();
         const bytes = new Uint8Array(await file.arrayBuffer().catch(() => new ArrayBuffer(0)));
+        if (await this.tryOpenCompressedBytes(bytes, name, source ?? null, mime)) return true;
+        if (this.consumeCompressionOpenError()) return false;
+        if (bytes.length && bytesLookTextual(bytes)) {
+            const parsedBase64 = parseEncodedDocument(decodeTextBytes(bytes), basenameOf(name));
+            if (parsedBase64) {
+                const origin: Base64Origin = {
+                    kind: "standalone",
+                    format: parsedBase64.format,
+                    decodedName: parsedBase64.decodedName,
+                    sourceName: name,
+                    sourceText: parsedBase64.sourceText
+                };
+                await this.openDecodedBase64Document(parsedBase64, {
+                    source: source ?? null,
+                    filename: parsedBase64.decodedName,
+                    origin
+                });
+                return true;
+            }
+        }
         const isSvg = looksLikeSvgDocument(name, mime, bytes);
         const isXml = looksLikeXmlDocument(name, mime, bytes);
         const isMarkdown = looksLikeMarkdownDocument(name, mime);
@@ -3966,6 +5431,9 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         file: File,
         opts?: { virtualPath?: string | null; filename?: string; channel?: OpenChannel | OpenChannel[] }
     ): Promise<boolean> {
+        this.clearBase64Context();
+        this.rememberedSaveHandle = null;
+        this.rememberedNativeWriteUri = null;
         /* INVARIANT: Document SKU drop/paste paints here. Settings workcenter/explorer sinks have no host. */
         if (inferCwspSkuFromLocation() === "document") {
             return this.paintSharedIngressFile(file, opts?.filename, opts?.virtualPath ?? null);
@@ -3995,6 +5463,15 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 /* fall through to in-viewer preview */
             }
         }
+        const sourceName = opts?.filename || file.name;
+        const head = new Uint8Array(await file.slice(0, 4).arrayBuffer().catch(() => new ArrayBuffer(0)));
+        if (detectDocumentCompression(head, sourceName)) {
+            const allBytes = new Uint8Array(await file.arrayBuffer().catch(() => new ArrayBuffer(0)));
+            if (await this.tryOpenCompressedBytes(allBytes, sourceName, opts?.virtualPath ?? null, file.type)) {
+                return true;
+            }
+            if (this.consumeCompressionOpenError()) return false;
+        }
         if (this.looksLikeBinaryPreviewFile(file)) {
             await this.showSharedBinaryPreview(file);
             if (opts?.virtualPath) {
@@ -4009,6 +5486,9 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             return false;
         }
         const text = await file.text().catch(() => "");
+        if (await this.tryOpenEncodedBase64(text, { source: opts?.virtualPath ?? null, filename: sourceName, nameHint: basenameOf(sourceName) })) {
+            return true;
+        }
         this.ingestOpenedMarkdownBody(text, opts?.filename || file.name, opts?.virtualPath ?? null);
         return true;
     }
@@ -4045,6 +5525,14 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             }
         } catch (error) {
             console.warn("[Viewer] Open-policy handoff failed:", error);
+        }
+        const sourceName = opts?.filename || file.name;
+        const head = new Uint8Array(await file.slice(0, 4).arrayBuffer().catch(() => new ArrayBuffer(0)));
+        if (detectDocumentCompression(head, sourceName)) {
+            const allBytes = new Uint8Array(await file.arrayBuffer().catch(() => new ArrayBuffer(0)));
+            if (await this.tryOpenCompressedBytes(allBytes, sourceName, opts?.virtualPath ?? null, file.type)) {
+                return true;
+            }
         }
         if (this.looksLikeBinaryPreviewFile(file)) {
             await this.showSharedBinaryPreview(file);
@@ -4236,17 +5724,22 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         /* WHY: view mode must not flush a hidden empty raw host over loaded markdown. */
         if (this.hexEditorDirty || this.viewMode === "hex") this.flushHexEditor();
         const flushed =
-            this.rawEditorDirty || this.viewMode === "raw" ? this.flushRawEditor() : this.contentRef.value || "";
+            this.rawEditorDirty || this.viewMode === "raw" || this.viewMode === "original"
+                ? this.flushRawEditor()
+                : this.contentRef.value || "";
         const content = String(flushed || "").trim()
             || (this.userClearedDocument ? String(flushed || "") : this.lastGoodBody);
         this.stateManager.save({
             content,
             filename: this.options.filename,
-            source: this.persistableSource()
+            source: this.persistableSource(),
+            base64Origin: this.serializeBase64Origin(),
+            compressionOrigin: this.serializeCompressionOrigin()
         });
     }
 
     private handleNewDocument(): void {
+        this.clearBase64Context();
         this.rememberedSaveHandle = null;
         this.rememberedNativeWriteUri = null;
         this.sourceUrl = null;
@@ -4836,7 +6329,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             const { invokeCwsPlatformIPC } = await import("com/routing/native/cws-bridge");
             const doc = await loadCapacitorDocument({ pending: true });
             if (doc) {
-                this.applyCapacitorLoadedDocument(doc);
+                await this.applyCapacitorLoadedDocument(doc);
                 const stashedAt = Number(doc.stashedAt || 0) || 0;
                 await invokeCwsPlatformIPC({
                     channel: "launcher:ack-share",
