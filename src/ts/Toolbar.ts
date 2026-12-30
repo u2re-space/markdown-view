@@ -96,6 +96,10 @@ export function createViewerToolbar(): HTMLElement {
                     <ui-icon class="view-viewer__toolbar-icon" icon="file-text" icon-style="duotone" size="20" aria-hidden="true"></ui-icon>
                     <span>Open File</span>
                 </button>
+                <button class="view-viewer__btn" data-action="save" type="button" title="Save to the path bar target, or pick a file">
+                    <ui-icon class="view-viewer__toolbar-icon" icon="floppy-disk" icon-style="duotone" size="20" aria-hidden="true"></ui-icon>
+                    <span>Save</span>
+                </button>
                 <button
                     class="view-viewer__btn"
                     data-action="toggle-menu"
@@ -129,10 +133,6 @@ export function createViewerMenu(): HTMLElement {
             <button class="view-viewer__btn" data-action="new" type="button" role="menuitem" title="New document — clear content and path; Save will ask where">
                 <ui-icon class="view-viewer__toolbar-icon" icon="file-plus" icon-style="duotone" size="20" aria-hidden="true"></ui-icon>
                 <span>New</span>
-            </button>
-            <button class="view-viewer__btn" data-action="save" type="button" role="menuitem" title="Save to the path bar target, or pick a file">
-                <ui-icon class="view-viewer__toolbar-icon" icon="floppy-disk" icon-style="duotone" size="20" aria-hidden="true"></ui-icon>
-                <span>Save</span>
             </button>
             <button class="view-viewer__btn" data-action="save-encoded" type="button" role="menuitem" title="Save current content encoded as base64 / data URL">
                 <ui-icon class="view-viewer__toolbar-icon" icon="floppy-disk" icon-style="duotone" size="20" aria-hidden="true"></ui-icon>

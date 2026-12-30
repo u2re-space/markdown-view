@@ -463,12 +463,13 @@ $_h-sizes: (
             /* ── Lists ── */
             ul,
             ol {
-                margin-block: 0 1rem;
+                margin-block: .5em 1rem;
                 padding-inline-start: 2em;
+                list-style-position: outside;
 
                 ol,
                 ul {
-                    margin-block: 0;
+                    margin-block: .25em .35em;
                 }
 
                 @container (max-inline-size: 480px) {
@@ -490,8 +491,12 @@ $_h-sizes: (
                 }
 
                 & > p {
-                    margin-block-start: 1rem;
+                    margin-block-start: .5rem;
                 }
+            }
+
+            li::marker {
+                color: var(--md-fg-muted);
             }
 
             ul {
@@ -509,6 +514,16 @@ $_h-sizes: (
             ol {
                 list-style-type: decimal;
 
+                ol,
+                ul ol {
+                    list-style-type: lower-alpha;
+
+                    ol,
+                    ul ol {
+                        list-style-type: lower-roman;
+                    }
+                }
+
                 &[type="a"] {
                     list-style-type: lower-alpha;
                 }
@@ -525,7 +540,6 @@ $_h-sizes: (
                     list-style-type: upper-roman;
                 }
             }
-
             /* ── Blockquote ── */
             blockquote {
                 margin: 0 0 1rem;
@@ -771,13 +785,17 @@ $_h-sizes: (
             }
 
             /* ── Task list ── */
-            .task-list-item {
+            .contains-task-list,
+            .task-list-item,
+            li:has(> input[type="checkbox"]) {
                 list-style-type: none;
+            }
 
-                input[type="checkbox"] {
-                    margin: 0 .2em .25em -1.6em;
-                    vertical-align: middle;
-                }
+            .contains-task-list > .task-list-item > input[type="checkbox"],
+            .task-list-item > input[type="checkbox"],
+            li:has(> input[type="checkbox"]) > input[type="checkbox"] {
+                margin: 0 .35em .2em -1.6em;
+                vertical-align: middle;
             }
 
             /* ── Footnotes ── */

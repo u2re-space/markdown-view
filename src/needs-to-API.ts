@@ -3499,6 +3499,38 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                     e.preventDefault();
                     void this.openRawSourceLink(detail);
                 });
+                rawHost.addEventListener("cwsp-raw-copy", (e: Event) => {
+                    const detail = (e as CustomEvent<{ text?: string; cut?: boolean }>).detail;
+                    const text = detail?.text || "";
+                    if (!text) return;
+                    e.preventDefault();
+                    void writeClipboardText(text)
+                        .then((ok) => {
+                            this.showMessage(ok ? (detail?.cut ? "Cut selection" : "Copied selection") : "Failed to copy to clipboard");
+                        })
+                        .catch(() => this.showMessage("Failed to copy to clipboard"));
+                });
+                rawHost.addEventListener("cwsp-raw-paste", (e: Event) => {
+                    const detail = (e as CustomEvent<{ apply?: (text: string) => void }>).detail;
+                    e.preventDefault();
+                    void (async () => {
+                        try {
+                            const { files, text } = await this.readSystemClipboard();
+                            if (files.length === 0 && text) {
+                                detail?.apply?.(text);
+                                this.showMessage("Pasted at selection");
+                                return;
+                            }
+                            if (files.length > 0) {
+                                await this.ingestPastedPayload(files, text);
+                                return;
+                            }
+                            this.showMessage("Clipboard is empty or access denied");
+                        } catch {
+                            this.showMessage("Could not read clipboard — check permissions");
+                        }
+                    })();
+                });
             }
         }
 
