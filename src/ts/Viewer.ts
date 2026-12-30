@@ -18,15 +18,33 @@ import {
     normalizeHexEncoding,
     HEX_TEXT_ENCODINGS
 } from "@fest-lib/fl-ui/markdown/hex-editor";
-import { createRawEditorHost, isRawEditorHost, normalizeRawInputMode } from "@fest-lib/fl-ui/markdown/raw-editor";
+import {
+    applyLineEnding,
+    createRawEditorHost,
+    detectLineEnding,
+    detectLineEndingFromBytes,
+    isRawEditorHost,
+    LINE_ENDINGS,
+    normalizeLineEnding,
+    normalizeRawInputMode,
+    normalizeToLf,
+    type LineEnding
+} from "@fest-lib/fl-ui/markdown/raw-editor";
 import { H } from "@fest-lib/lure";
 
 export {
     createHexEditorHost,
     isHexEditorHost,
+    applyLineEnding,
     createRawEditorHost,
+    detectLineEnding,
+    detectLineEndingFromBytes,
     isRawEditorHost,
+    LINE_ENDINGS,
+    normalizeLineEnding,
     normalizeRawInputMode,
+    normalizeToLf,
+    type LineEnding,
     bytesAreUtf8Text,
     bytesToLatin1,
     latin1ToBytes,

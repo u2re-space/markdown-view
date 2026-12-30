@@ -42,7 +42,13 @@ import {
     isRawEditorHost,
     latin1ToBytes,
     normalizeHexEncoding,
-    normalizeRawInputMode
+    normalizeRawInputMode,
+    applyLineEnding,
+    detectLineEnding,
+    detectLineEndingFromBytes,
+    normalizeLineEnding,
+    normalizeToLf,
+    type LineEnding
 } from "./ts/Viewer";
 import {
     createNativeStorageDocument,
@@ -245,6 +251,8 @@ interface ViewerState {
     compressionOrigin?: CompressionOrigin;
     /** WHY: distinguish a saved empty document from a fresh default document on reload. */
     emptyDocument?: boolean;
+    /** Text editor EOL style preserved across saves and reloads. */
+    lineEnding?: LineEnding;
 }
 
 const STORAGE_KEY = "rs-viewer-state";
@@ -731,6 +739,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private binaryPreviewKind: BinaryPreviewKind = "none";
     private currentMimeType = "";
     private currentTextEncoding: TextEncodingMode = "auto";
+    private currentLineEnding: LineEnding = "lf";
     private previewObjectUrl: string | null = null;
     /** Whole-page drag/drop when the viewer is standalone (captures misses on shell padding). */
     private windowDnDController: AbortController | null = null;
@@ -857,10 +866,20 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
 
         /* WHY: applyRouteParams (share / SKU handoff) must win over the last saved document. */
         const savedState = this.stateManager.load();
-        const savedEmpty = Boolean(savedState?.emptyDocument && !String(savedState?.content || "").trim());
-        const savedBody = String(savedState?.content || "").trim();
-        const initial = String(options.initialContent || (savedEmpty ? "" : savedBody) || (savedEmpty ? "" : DEFAULT_CONTENT));
-        this.lastGoodBody = savedEmpty ? "" : initial.trim() ? initial : DEFAULT_CONTENT;
+        const savedContentRaw = String(savedState?.content || "");
+        this.currentLineEnding = savedState?.lineEnding
+            ? normalizeLineEnding(savedState.lineEnding, detectLineEnding(savedContentRaw))
+            : detectLineEnding(savedContentRaw, "lf");
+        const savedEmpty = Boolean(savedState?.emptyDocument && !savedContentRaw.trim());
+        const savedBody = savedContentRaw.trim();
+        const initialRaw = String(
+            options.initialContent || (savedEmpty ? "" : savedBody) || (savedEmpty ? "" : DEFAULT_CONTENT)
+        );
+        const initial = normalizeToLf(initialRaw);
+        if (initialRaw.includes("\r")) {
+            this.currentLineEnding = detectLineEnding(initialRaw, this.currentLineEnding);
+        }
+        this.lastGoodBody = savedEmpty ? "" : initial.trim() ? initial : normalizeToLf(DEFAULT_CONTENT);
         this.userClearedDocument = savedEmpty;
         this.contentRef.value = this.lastGoodBody;
         if (!options.filename && savedState?.filename) this.options.filename = savedState.filename;
@@ -1001,6 +1020,11 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
      * Update the displayed content
      */
     setContent(content: string, filename?: string, source?: string | null): void {
+        const rawContent = String(content ?? "");
+        if (rawContent.includes("\r")) {
+            this.setCurrentLineEnding(detectLineEnding(rawContent, this.currentLineEnding));
+        }
+        content = normalizeToLf(rawContent);
         if (filename) {
             this.options.filename = filename;
         }
@@ -1023,7 +1047,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     }
 
     private rememberPaintBody(content: string): void {
-        const next = String(content ?? "");
+        const next = normalizeToLf(String(content ?? ""));
         if (!next.trim()) return;
         this.lastGoodBody = next;
         this.lastGoodBytes = new TextEncoder().encode(next);
@@ -1058,6 +1082,9 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         sourceBytes?: Uint8Array
     ): void {
         this.currentTextEncoding = normalizeHexEncoding(encoding || "auto");
+        if (sourceBytes?.length) this.setCurrentLineEnding(detectLineEndingFromBytes(sourceBytes));
+        else this.setCurrentLineEnding(detectLineEnding(body));
+        body = normalizeToLf(body);
         this.binaryPreviewActive = false;
         this.binaryPreviewKind = "none";
         this.currentMimeType = "";
@@ -1531,6 +1558,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                     try {
                         /* PERF: binary paints via decoded text; keep selected encoding in sync. */
                         rawTarget.setEncoding(this.currentTextEncoding, false);
+                        rawTarget.setLineEnding(this.currentLineEnding, false);
                         rawTarget.value = this.preferByteSave
                             ? decodeBytesWithEncoding(this.lastGoodBytes, this.currentTextEncoding)
                             : c;
@@ -2098,7 +2126,9 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         const isTextMode = isSvg || bytesLookTextual(bytes);
         if (isTextMode) {
             const enc = normalizeHexEncoding(await this.getTextEncodingMode());
-            const body = decodeBytesWithEncoding(bytes, enc);
+            const rawBody = decodeBytesWithEncoding(bytes, enc);
+            this.setCurrentLineEnding(detectLineEndingFromBytes(bytes, detectLineEnding(rawBody)));
+            const body = normalizeToLf(rawBody);
             if (!String(body || "").trim()) {
                 this.binaryPreviewActive = false;
                 this.binaryPreviewKind = "none";
@@ -2114,6 +2144,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                     this.paintingRaw = true;
                     try {
                         raw.setEncoding(enc, false);
+                        raw.setLineEnding(this.currentLineEnding, false);
                         raw.value = body;
                     } finally {
                         this.paintingRaw = false;
@@ -2257,7 +2288,9 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.rawEditorDirty = false;
         this.hexEditorDirty = false;
         if (isText) {
-            const body = decodeBytesWithEncoding(bytes, enc);
+            const rawBody = decodeBytesWithEncoding(bytes, enc);
+            this.setCurrentLineEnding(detectLineEndingFromBytes(bytes, detectLineEnding(rawBody)));
+            const body = normalizeToLf(rawBody);
             this.currentMimeType = isSvg ? (mime || "image/svg+xml") : (mime || "");
             this.binaryPreviewActive = isSvg;
             this.binaryPreviewKind = isSvg ? "svg" : "none";
@@ -3330,17 +3363,21 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         if (!isRawEditorHost(raw)) return;
         if (this.rawEditorDirty) {
             const draft = this.flushRawEditor();
-            this.lastGoodBytes = encodeTextWithEncoding(draft, this.currentTextEncoding);
+            this.lastGoodBytes = encodeTextWithEncoding(
+                this.applyCurrentLineEnding(draft),
+                this.currentTextEncoding
+            );
             this.lastGoodBody = draft;
         }
         this.currentTextEncoding = enc;
-        const text = decodeBytesWithEncoding(this.lastGoodBytes, enc);
+        const text = normalizeToLf(decodeBytesWithEncoding(this.lastGoodBytes, enc));
         this.lastGoodBody = text;
         this.contentRef.value = text;
         this.rawEditorDirty = false;
         this.paintingRaw = true;
         try {
             raw.setEncoding(enc, false);
+            raw.setLineEnding(this.currentLineEnding, false);
             raw.value = text;
         } finally {
             this.paintingRaw = false;
@@ -3479,6 +3516,16 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 rawHost.addEventListener("cwsp-raw-encoding-change", this.#onRawEncodingChange as EventListener);
                 rawHost.addEventListener("cwsp-raw-input-mode-change", this.#onRawInputModeChange as EventListener);
             }
+            const eolMarker = rawHost as HTMLElement & { __cwspRawEolBound?: boolean };
+            if (!eolMarker.__cwspRawEolBound) {
+                eolMarker.__cwspRawEolBound = true;
+                rawHost.addEventListener("cwsp-raw-eol-change", (ev: Event) => {
+                    const detail = (ev as CustomEvent<{ eol?: string }>).detail;
+                    this.currentLineEnding = normalizeLineEnding(detail?.eol, this.currentLineEnding);
+                    this.rawEditorDirty = true;
+                    if (this.viewMode !== "original") this.payloadEditedSinceOrigin = true;
+                });
+            }
             void this.syncReaderInputModeFromSettings();
             const noticeMarker = rawHost as HTMLElement & { __cwspRawEventsBound?: boolean };
             if (!noticeMarker.__cwspRawEventsBound) {
@@ -3541,27 +3588,40 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         });
         if (hexHost && !(hexHost as HTMLElement & { __cwspHexClipboardBound?: boolean }).__cwspHexClipboardBound) {
             (hexHost as HTMLElement & { __cwspHexClipboardBound?: boolean }).__cwspHexClipboardBound = true;
+            hexHost.addEventListener("cwsp-hex-notice", (e: Event) => {
+                const message = (e as CustomEvent<{ message?: string }>).detail?.message;
+                if (message) this.showMessage(message);
+            });
             hexHost.addEventListener("cwsp-hex-copy", (e: Event) => {
-                const detail = (e as CustomEvent<{ text?: string }>).detail;
+                const detail = (e as CustomEvent<{ text?: string; message?: string }>).detail;
                 const text = detail?.text || "";
                 if (!text) return;
                 e.preventDefault();
                 void writeClipboardText(text)
                     .then((ok) => {
-                        if (ok) this.showMessage("Copied hex to clipboard");
+                        if (ok) this.showMessage(detail?.message || "Copied hex to clipboard");
                         else this.showMessage("Failed to copy to clipboard");
                     })
                     .catch(() => this.showMessage("Failed to copy to clipboard"));
             });
             hexHost.addEventListener("cwsp-hex-paste", (e: Event) => {
-                const detail = (e as CustomEvent<{ apply?: (text: string) => void }>).detail;
+                const detail = (e as CustomEvent<{ apply?: (text: string) => void; textOnly?: boolean; message?: string }>).detail;
                 e.preventDefault();
                 void (async () => {
                     try {
                         const { files, text } = await this.readSystemClipboard();
+                        if (detail?.textOnly) {
+                            if (text) {
+                                detail?.apply?.(text);
+                                if (detail?.message) this.showMessage(detail.message);
+                            } else {
+                                this.showMessage("Clipboard is empty or access denied");
+                            }
+                            return;
+                        }
                         if (files.length === 0 && text) {
                             detail?.apply?.(text);
-                            this.showMessage("Pasted at selection");
+                            this.showMessage(detail?.message || "Pasted at selection");
                             return;
                         }
                         if (files.length > 0) {
@@ -4371,7 +4431,8 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             this.paintingRaw = true;
             try {
                 raw.setEncoding(this.currentTextEncoding, false);
-                const text = decodeBytesWithEncoding(this.lastGoodBytes, this.currentTextEncoding);
+                raw.setLineEnding(this.currentLineEnding, false);
+                const text = normalizeToLf(decodeBytesWithEncoding(this.lastGoodBytes, this.currentTextEncoding));
                 raw.value = text;
             } finally {
                 this.paintingRaw = false;
@@ -4380,7 +4441,10 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     }
 
     private adoptTextBody(text: string, opts?: { encoding?: TextEncodingMode; bytes?: Uint8Array }): void {
-        const next = String(text ?? "");
+        const raw = String(text ?? "");
+        const next = normalizeToLf(raw);
+        if (opts?.bytes?.length) this.setCurrentLineEnding(detectLineEndingFromBytes(opts.bytes));
+        else if (raw.includes("\r")) this.setCurrentLineEnding(detectLineEnding(raw, this.currentLineEnding));
         if (next.trim()) {
             this.lastGoodBody = next;
             this.userClearedDocument = false;
@@ -4388,13 +4452,19 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             this.lastGoodBody = next;
         }
         this.contentRef.value = next;
-        this.lastGoodBytes = opts?.bytes ?? encodeTextWithEncoding(this.lastGoodBody, opts?.encoding ?? this.currentTextEncoding);
+        this.lastGoodBytes =
+            opts?.bytes ??
+            encodeTextWithEncoding(
+                this.applyCurrentLineEnding(this.lastGoodBody),
+                opts?.encoding ?? this.currentTextEncoding
+            );
         this.preferByteSave = false;
     }
 
     private adoptBytes(bytes: Uint8Array): void {
         this.lastGoodBytes = bytes;
-        this.lastGoodBody = new TextDecoder("utf-8").decode(bytes);
+        this.setCurrentLineEnding(detectLineEndingFromBytes(bytes, "lf"));
+        this.lastGoodBody = normalizeToLf(new TextDecoder("utf-8").decode(bytes));
         this.contentRef.value = this.lastGoodBody;
         if (this.lastGoodBody.trim()) this.userClearedDocument = false;
         this.preferByteSave = true;
@@ -4418,12 +4488,13 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         const host = this.hexEditorEl();
         if (isHexEditorHost(host)) {
             const bytes = host.commitBytes();
+            this.setCurrentLineEnding(detectLineEndingFromBytes(bytes));
             /* WHY: leaving HEX must decode with the selected text encoding (UTF-8 / cp1251 / Latin-1). */
             if (bytesAreUtf8Text(bytes)) {
-                this.adoptTextBody(new TextDecoder("utf-8").decode(bytes), { encoding: "utf-8", bytes });
+                this.adoptTextBody(normalizeToLf(new TextDecoder("utf-8").decode(bytes)), { encoding: "utf-8", bytes });
             } else {
                 this.lastGoodBytes = bytes;
-                this.lastGoodBody = decodeBytesWithEncoding(bytes, this.currentTextEncoding);
+                this.lastGoodBody = normalizeToLf(decodeBytesWithEncoding(bytes, this.currentTextEncoding));
                 this.contentRef.value = this.lastGoodBody;
                 if (this.lastGoodBody.trim()) this.userClearedDocument = false;
                 this.preferByteSave = true;
@@ -4437,6 +4508,19 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
     private setRawEditorVisible(visible: boolean, rawElement?: HTMLElement | null): void {
         const el = rawElement || this.rawEditorEl();
         if (el) el.hidden = !visible;
+    }
+
+    private setCurrentLineEnding(raw: unknown, fallback?: LineEnding): void {
+        const next = normalizeLineEnding(raw, fallback ?? this.currentLineEnding);
+        this.currentLineEnding = next;
+        const rawEl = this.rawEditorEl();
+        if (isRawEditorHost(rawEl) && typeof rawEl.setLineEnding === "function") {
+            rawEl.setLineEnding(next, false);
+        }
+    }
+
+    private applyCurrentLineEnding(text: string): string {
+        return applyLineEnding(text, this.currentLineEnding);
     }
 
     private elementText(el: HTMLElement | null | undefined): string {
@@ -4456,6 +4540,9 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         const host = this.rawEditorEl();
         if (isRawEditorHost(host)) {
             const next = host.value;
+            if (typeof host.setLineEnding === "function" && host.eol) {
+                this.currentLineEnding = normalizeLineEnding(host.eol, this.currentLineEnding);
+            }
             /* INVARIANT: never replace a loaded buffer with an empty host unless the user edited it empty. */
             if (!String(next).trim() && String(cur).trim()) {
                 if (!this.rawEditorDirty) {
@@ -4595,10 +4682,11 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.commitActiveEditor();
         if (this.preferByteSave) return this.lastGoodBytes;
         const text = this.flushRawEditor();
+        const withEol = this.applyCurrentLineEnding(text);
         if (this.currentTextEncoding !== "auto" && this.currentTextEncoding !== "utf-8") {
-            return encodeTextWithEncoding(text, this.currentTextEncoding);
+            return encodeTextWithEncoding(withEol, this.currentTextEncoding);
         }
-        return text;
+        return withEol;
     }
 
     private async handleSave(): Promise<void> {
@@ -5739,11 +5827,13 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         if (kind === "svg" || looksLikeTextMimeOrName(name, mime)) {
             const enc = normalizeHexEncoding(opts?.encoding || (kind === "svg" ? await this.getTextEncodingMode() : "auto"));
             this.currentTextEncoding = enc;
-            const text = decodeBytesWithEncoding(bytes, enc);
+            const text = normalizeToLf(decodeBytesWithEncoding(bytes, enc));
+            this.setCurrentLineEnding(detectLineEndingFromBytes(bytes, detectLineEnding(text)));
             this.adoptTextBody(text, { encoding: enc, bytes });
             const raw = this.rawEditorEl();
             if (isRawEditorHost(raw)) {
                 raw.setEncoding(enc, false);
+                raw.setLineEnding(this.currentLineEnding, false);
                 raw.value = text;
             }
         } else {
@@ -5761,7 +5851,11 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         if (previewMode === "hex") this.paintHexFromBytes();
         if (previewMode === "raw") {
             const raw = this.rawEditorEl();
-            if (isRawEditorHost(raw)) raw.value = decodeTextBytes(bytes);
+            if (isRawEditorHost(raw)) {
+                raw.setEncoding(this.currentTextEncoding, false);
+                raw.setLineEnding(this.currentLineEnding, false);
+                raw.value = normalizeToLf(decodeTextBytes(bytes));
+            }
         }
         this.showMessage(name);
     }
@@ -5818,7 +5912,8 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
             source: this.persistableSource(),
             base64Origin: this.serializeBase64Origin(),
             compressionOrigin: this.serializeCompressionOrigin(),
-            emptyDocument: this.userClearedDocument && !content.trim()
+            emptyDocument: this.userClearedDocument && !content.trim(),
+            lineEnding: this.currentLineEnding
         });
     }
 
@@ -5833,6 +5928,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.binaryPreviewKind = "none";
         this.currentMimeType = "";
         this.currentTextEncoding = "auto";
+        this.setCurrentLineEnding("lf");
         this.pendingBinaryPreview = null;
         this.pathHistory = [];
         this.pathHistoryIndex = -1;
