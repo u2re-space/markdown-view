@@ -1089,6 +1089,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.binaryPreviewKind = "none";
         this.currentMimeType = "";
         this.pendingBinaryPreview = null;
+        this.clearRenderSurface();
         if (body.length > 0 && textIngressLooksCorrupt(body)) {
             /* WHY: warning markdown used to replace lastGoodBytes — HEX then showed the warning. */
             const name = String(filename || "");
@@ -1109,6 +1110,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                     this.options.source = source;
                     this.syncOpenedPath(this.sourceUrl);
                 }
+                this.clearRawEditorSurface();
                 this.viewMode = "hex";
                 this.applyViewSurfaces();
                 this.paintHexFromBytes();
@@ -1116,6 +1118,8 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 return;
             }
             this.showMessage("Use HEX");
+            this.clearRawEditorSurface();
+            this.clearHexEditorSurface();
             this.viewMode = "hex";
             this.applyViewSurfaces();
             return;
@@ -1131,16 +1135,14 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                       : defaultViewerModeForDocument({ name: kindName, bytes: new TextEncoder().encode(body) })
                 : "interpret");
         this.viewMode = defaultMode;
-        this.setContent(body, filename, source ?? undefined);
         if (!String(body || "").trim()) {
             /* WHY: a real zero-byte/blank file must show an empty editor, not keep previous lastGoodBody. */
             this.userClearedDocument = true;
-            this.lastGoodBody = body;
-            this.lastGoodBytes = sourceBytes ?? encodeTextWithEncoding(body, this.currentTextEncoding);
+            this.lastGoodBody = "";
+            this.lastGoodBytes = sourceBytes ?? encodeTextWithEncoding("", this.currentTextEncoding);
             this.preferByteSave = false;
-            this.contentRef.value = body;
-            this.repaintMarkdown();
         }
+        this.setContent(body, filename, source ?? undefined);
         const raw = this.rawEditorEl();
         if (isRawEditorHost(raw)) {
             raw.setEncoding(this.currentTextEncoding, false);
@@ -1153,6 +1155,8 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         }
         this.applyViewSurfaces(this.rawEditorEl(), this.queryViewerSlotted("[data-render-target]"));
         if (defaultMode === "interpret") this.repaintMarkdown();
+        if (this.viewMode === "hex") this.paintHexFromBytes();
+        else this.clearHexEditorSurface();
         this.saveState();
     }
 
@@ -2022,6 +2026,47 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.syncViewTabs();
     }
 
+    /** Drop rendered preview DOM + blob URL so a hidden surface never keeps the previous document. */
+    private clearRenderSurface(): void {
+        if (this.previewObjectUrl) {
+            try {
+                URL.revokeObjectURL(this.previewObjectUrl);
+            } catch {
+                /* ignore */
+            }
+            this.previewObjectUrl = null;
+        }
+        const renderTarget = this.queryViewerSlotted("[data-render-target]");
+        if (!renderTarget) return;
+        renderTarget.replaceChildren();
+        renderTarget.removeAttribute("aria-busy");
+        renderTarget.removeAttribute("data-md-state");
+    }
+
+    /** Stale bytes/history in a hidden HEX editor must not survive a new document open. */
+    private clearHexEditorSurface(): void {
+        const host = this.hexEditorEl();
+        if (!isHexEditorHost(host)) return;
+        const draft = host as { clearDraft?: () => void };
+        if (typeof draft.clearDraft === "function") {
+            draft.clearDraft();
+        } else {
+            host.bytes = new Uint8Array(0);
+        }
+    }
+
+    /** Clear raw draft/history when opening binary content that is not shown as text. */
+    private clearRawEditorSurface(): void {
+        const raw = this.rawEditorEl();
+        if (!isRawEditorHost(raw)) return;
+        const draft = raw as { clearDraft?: () => void };
+        if (typeof draft.clearDraft === "function") {
+            draft.clearDraft();
+        } else {
+            raw.value = "";
+        }
+    }
+
     private serializeBase64Origin(): SerializedBase64Origin | undefined {
         const origin = this.base64Origin;
         if (!origin) return undefined;
@@ -2135,6 +2180,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 this.currentMimeType = "";
                 this.pendingBinaryPreview = null;
                 this.currentTextEncoding = enc;
+                this.clearRenderSurface();
                 this.adoptTextBody(body, { encoding: enc, bytes });
                 this.rawEditorDirty = false;
                 this.hexEditorDirty = false;
@@ -2150,6 +2196,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                         this.paintingRaw = false;
                     }
                 }
+                this.clearHexEditorSurface();
                 this.applyViewSurfaces(this.rawEditorEl(), this.queryViewerSlotted("[data-render-target]"));
             } else if (isSvg) {
                 const file = new File([bytes], name, { type: mime || "image/svg+xml" });
@@ -4445,12 +4492,8 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         const next = normalizeToLf(raw);
         if (opts?.bytes?.length) this.setCurrentLineEnding(detectLineEndingFromBytes(opts.bytes));
         else if (raw.includes("\r")) this.setCurrentLineEnding(detectLineEnding(raw, this.currentLineEnding));
-        if (next.trim()) {
-            this.lastGoodBody = next;
-            this.userClearedDocument = false;
-        } else if (this.userClearedDocument) {
-            this.lastGoodBody = next;
-        }
+        this.lastGoodBody = next;
+        this.userClearedDocument = !next.trim();
         this.contentRef.value = next;
         this.lastGoodBytes =
             opts?.bytes ??
@@ -4466,7 +4509,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.setCurrentLineEnding(detectLineEndingFromBytes(bytes, "lf"));
         this.lastGoodBody = normalizeToLf(new TextDecoder("utf-8").decode(bytes));
         this.contentRef.value = this.lastGoodBody;
-        if (this.lastGoodBody.trim()) this.userClearedDocument = false;
+        this.userClearedDocument = !this.lastGoodBody.trim();
         this.preferByteSave = true;
     }
 
@@ -5837,6 +5880,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                 raw.value = text;
             }
         } else {
+            this.clearRawEditorSurface();
             this.adoptBytes(bytes);
         }
         const previewMode = opts?.defaultMode ?? defaultViewerModeForDocument({
@@ -5849,6 +5893,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.viewMode = previewMode;
         this.applyViewSurfaces(this.rawEditorEl(), this.queryViewerSlotted("[data-render-target]"));
         if (previewMode === "hex") this.paintHexFromBytes();
+        else this.clearHexEditorSurface();
         if (previewMode === "raw") {
             const raw = this.rawEditorEl();
             if (isRawEditorHost(raw)) {
@@ -5919,6 +5964,7 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
 
     private handleNewDocument(): void {
         this.clearBase64Context();
+        this.clearRenderSurface();
         this.rememberedSaveHandle = null;
         this.rememberedNativeWriteUri = null;
         this.sourceUrl = null;
@@ -5934,28 +5980,27 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
         this.pathHistoryIndex = -1;
         this.rawEditorDirty = false;
         this.userClearedDocument = true;
-        this.lastGoodBody = DEFAULT_CONTENT;
-        this.lastGoodBytes = new TextEncoder().encode(DEFAULT_CONTENT);
+        this.lastGoodBody = "";
+        this.lastGoodBytes = new Uint8Array(0);
         this.preferByteSave = false;
         this.hexEditorDirty = false;
         this.viewMode = "raw";
         const raw = this.rawEditorEl();
+        if (isRawEditorHost(raw)) {
+            raw.setEncoding("auto", false);
+            raw.setLineEnding("lf", false);
+        }
+        this.clearHexEditorSurface();
+        this.clearRawEditorSurface();
+        this.contentRef.value = "";
         const renderTarget = this.queryViewerSlotted("[data-render-target]");
         if (renderTarget) renderTarget.hidden = true;
         this.setRawEditorVisible(true, raw);
         this.setHexEditorVisible(false);
         this.syncViewerViewMode();
-        /* WHY: saveState → flushRawEditor would write the old draft back into contentRef. */
-        if (isRawEditorHost(raw) && typeof (raw as { clearDraft?: () => void }).clearDraft === "function") {
-            (raw as { clearDraft: () => void }).clearDraft();
-        } else {
-            const source = this.rawSourceEl(raw);
-            if (source instanceof HTMLTextAreaElement) source.value = "\n";
-            else if (source) source.textContent = "\n";
-        }
-        this.contentRef.value = "\n";
         this.syncOpenedPath("");
         this.syncPathBackButton();
+        this.syncToolbarDocumentTitle();
         this.saveState();
         if (isRawEditorHost(raw) && typeof (raw as { placeCaretAtStart?: () => void }).placeCaretAtStart === "function") {
             (raw as { placeCaretAtStart: () => void }).placeCaretAtStart();
@@ -6645,12 +6690,14 @@ export const CwViewViewer = createViewConstructor(TAG, (Base: any)=>{
                         text?: string;
                         content?: string;
                     };
-                    const inline = String(blob.content || blob.text || "").trim();
-                    if (inline && !isAndroidLocalShareUri(inline)) {
+                    const hasInline = blob?.content != null || blob?.text != null;
+                    const inline = String(blob?.content ?? blob?.text ?? "");
+                    /* WHY: zero-byte text shares have content:"" — still a valid empty document. */
+                    if (hasInline && !isAndroidLocalShareUri(inline)) {
                         return new File(
                             [inline],
-                            String(blob.name || echo.name || "shared.txt"),
-                            { type: String(blob.mime || echo.mime || "text/plain") }
+                            String(blob?.name || echo.name || "shared.txt"),
+                            { type: String(blob?.mime || echo.mime || "text/plain") }
                         );
                     }
                     if (!blob?.data) return null;
